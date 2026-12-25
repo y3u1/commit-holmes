@@ -1,13 +1,17 @@
-"""Versioned prompt templates fusing commit metadata, multi-source evidences & AST slices."""
+"""Configurable versioned prompt templates fusing commits, evidences & AST slices."""
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from commit_holmes.models import ChangeUnit, CodeSlice, CommitRecord, Evidence
 
-PROMPT_VERSION = "v2.0"
+if TYPE_CHECKING:
+    from commit_holmes.config import PromptConfig
+
+PROMPT_VERSION = "v2.1"
 _MAX_FILES_SCREEN = 25
 _MAX_EVIDENCE_CHARS = 3500
 _MESSAGE_LIMIT = 8000
@@ -64,13 +68,128 @@ Repository context follows:
 """
 
 
-def screen_prompt_hash() -> str:
-    return hashlib.sha256(f"{PROMPT_VERSION}:screen:{_SCREEN_SYSTEM}".encode()).hexdigest()[:16]
+def _has_custom_prompt(prompt_cfg: PromptConfig | None, domain: str) -> bool:
+    if prompt_cfg is None:
+        return domain != "linux_npu_driver"
+    return bool(
+        prompt_cfg.target
+        or prompt_cfg.include_criteria
+        or prompt_cfg.exclude_criteria
+        or prompt_cfg.extra_instructions
+        or prompt_cfg.layers
+        or prompt_cfg.fix_kinds
+        or prompt_cfg.screen_template
+        or prompt_cfg.verify_template
+        or domain != "linux_npu_driver"
+    )
 
 
-def verify_prompt_hash(repo_ctx: str = "") -> str:
-    raw = f"{PROMPT_VERSION}:verify:{_VERIFY_SYSTEM_RULES}{repo_ctx}".encode()
-    return hashlib.sha256(raw).hexdigest()[:16]
+def build_screen_system(
+    prompt_cfg: PromptConfig | None = None,
+    *,
+    domain: str = "linux_npu_driver",
+) -> str:
+    """Build Stage A system prompt honoring ``[prompt]`` overrides or custom template."""
+    if prompt_cfg is not None and prompt_cfg.screen_template is not None:
+        return prompt_cfg.screen_template.read_text(encoding="utf-8")
+    if not _has_custom_prompt(prompt_cfg, domain):
+        return _SCREEN_SYSTEM
+
+    assert prompt_cfg is not None
+    target = prompt_cfg.target or f"relevant fixes/changes in domain '{domain}'"
+    lines = [
+        "You are a software analyst screening repository change units using commit messages, "
+        "trailers, file paths, and multi-source evidences.",
+        f"Target: {target}",
+    ]
+    if prompt_cfg.include_criteria:
+        lines.append("\nInclusion criteria (any one is sufficient):")
+        for idx, item in enumerate(prompt_cfg.include_criteria, start=1):
+            lines.append(f"{idx}. {item}")
+    if prompt_cfg.exclude_criteria:
+        lines.append("\nExclude:")
+        for item in prompt_cfg.exclude_criteria:
+            lines.append(f"- {item}")
+    if prompt_cfg.extra_instructions:
+        lines.append("\nAdditional instructions:\n" + prompt_cfg.extra_instructions.strip())
+    lines.append(
+        "\nReturn ONLY a JSON object with exact keys:\n"
+        '{"is_relevant": true/false, "confidence": 1-5, "root_cause": "", "symptom": "", '
+        '"security_impact": "", "reason": ""}\n'
+    )
+    return "\n".join(lines)
+
+
+def build_verify_system(
+    prompt_cfg: PromptConfig | None = None,
+    *,
+    repo_ctx: str = "",
+    domain: str = "linux_npu_driver",
+    domain_hint: str = "",
+) -> str:
+    """Build Stage B system prompt honoring ``[prompt]``, ``domain_hint`` & ``repo_ctx``."""
+    hint_block = f"\nRepository domain hint: {domain_hint.strip()}\n" if domain_hint.strip() else ""
+    if prompt_cfg is not None and prompt_cfg.verify_template is not None:
+        tmpl = prompt_cfg.verify_template.read_text(encoding="utf-8").rstrip()
+        return f"{tmpl}{hint_block}\n\n{repo_ctx}"
+    if not _has_custom_prompt(prompt_cfg, domain) and not hint_block:
+        return _VERIFY_SYSTEM_RULES + repo_ctx
+
+    assert prompt_cfg is not None
+    target = prompt_cfg.target or f"genuine target fixes in domain '{domain}'"
+    layers = ", ".join(f'"{x}"' for x in prompt_cfg.resolved_layers())
+    fix_kinds = ", ".join(f'"{x}"' for x in prompt_cfg.resolved_fix_kinds())
+    default_layer = prompt_cfg.resolved_layers()[0]
+    default_kind = prompt_cfg.resolved_fix_kinds()[0]
+
+    lines = [
+        "You are a senior software analyst performing final verification of a candidate change "
+        "using multi-source evidence, a trimmed unified diff, and AST-extracted changed functions.",
+        f"Target: {target}",
+    ]
+    if prompt_cfg.include_criteria:
+        lines.append("\nInclusion criteria:")
+        for idx, item in enumerate(prompt_cfg.include_criteria, start=1):
+            lines.append(f"{idx}. {item}")
+    if prompt_cfg.exclude_criteria:
+        lines.append("\nExclusion criteria:")
+        for item in prompt_cfg.exclude_criteria:
+            lines.append(f"- {item}")
+    lines.extend(
+        [
+            "\nIndependently verify based on actual code logic:",
+            "1. is_code_change (bool): True only if executable runtime logic changed.",
+            "2. is_target_related (bool): True if the change touches the target component.",
+            "3. is_vuln_fix (bool): True if it genuinely matches the target fix criteria.",
+            f"4. fix_kind: one of {fix_kinds}.",
+            "5. is_rollup (bool): True for merge/sync/release-drop commits bundling many changes.",
+            f"6. layer: one of {layers}.",
+            "7. core_files: 1-5 most relevant source paths from the commit's file list.",
+            "8. reason: concise one-sentence justification grounded in the diff/functions.",
+        ]
+    )
+    if prompt_cfg.extra_instructions:
+        lines.append("\nAdditional instructions:\n" + prompt_cfg.extra_instructions.strip())
+    if hint_block:
+        lines.append(hint_block.strip())
+    lines.append(
+        "\nReturn ONLY a JSON object with exact keys:\n"
+        '{"is_code_change": true/false, "is_target_related": true/false, '
+        '"is_vuln_fix": true/false, '
+        f'"fix_kind": "{default_kind}", "is_rollup": false, "layer": "{default_layer}", '
+        '"core_files": ["path"], "reason": ""}\n\nRepository context follows:\n'
+    )
+    return "\n".join(lines) + repo_ctx
+
+
+def screen_prompt_hash(system_text: str | None = None) -> str:
+    body = system_text if system_text is not None else _SCREEN_SYSTEM
+    return hashlib.sha256(f"{PROMPT_VERSION}:screen:{body}".encode()).hexdigest()[:16]
+
+
+def verify_prompt_hash(repo_ctx: str = "", *, system_text: str | None = None) -> str:
+    body = system_text if system_text is not None else (_VERIFY_SYSTEM_RULES + repo_ctx)
+    return hashlib.sha256(f"{PROMPT_VERSION}:verify:{body}".encode()).hexdigest()[:16]
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -104,6 +223,8 @@ def screen_messages(
     unit: ChangeUnit,
     commit: CommitRecord | None,
     evidences: Sequence[Evidence],
+    *,
+    system_text: str | None = None,
 ) -> list[dict[str, str]]:
     lines = [
         f"unit: #{unit.id} kind={unit.kind} repo={unit.canonical_repo} sha={unit.canonical_sha}",
@@ -122,7 +243,7 @@ def screen_messages(
     lines.append("evidences:")
     lines.append(format_evidences(evidences))
     return [
-        {"role": "system", "content": _SCREEN_SYSTEM},
+        {"role": "system", "content": system_text if system_text is not None else _SCREEN_SYSTEM},
         {"role": "user", "content": "\n".join(lines)},
     ]
 
@@ -133,6 +254,8 @@ def verify_messages(
     evidences: Sequence[Evidence],
     code_slice: CodeSlice | None,
     repo_ctx: str,
+    *,
+    system_text: str | None = None,
 ) -> list[dict[str, str]]:
     lines = [
         f"unit: #{unit.id} kind={unit.kind} repo={unit.canonical_repo} sha={unit.canonical_sha}",
@@ -160,7 +283,8 @@ def verify_messages(
     lines.append("diff:")
     lines.append((code_slice.core_diff if code_slice else "") or "(no text diff available)")
 
+    sys_content = system_text if system_text is not None else (_VERIFY_SYSTEM_RULES + repo_ctx)
     return [
-        {"role": "system", "content": _VERIFY_SYSTEM_RULES + repo_ctx},
+        {"role": "system", "content": sys_content},
         {"role": "user", "content": "\n".join(lines)},
     ]

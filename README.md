@@ -69,9 +69,10 @@ uv run holmes view
 | Command | Purpose |
 | --- | --- |
 | `holmes init [PATH]` | Generate `holmes.toml` (supports `--scan-dir`) |
+| `holmes add <TARGET>` | Add a local repo path or remote Git URL (auto-cloned on `sync`) |
 | `holmes check [--ping]` | Validate config, GitHub token (`env` / `.env` / `gh`), and LLM endpoint |
-| `holmes sync [--repo ...]` | Incrementally `git fetch` repos and update `vulns.git` |
-| `holmes collect [--since ...]` | Lightweight batched commit indexing + cross-repo dedup |
+| `holmes sync [--repo ...]` | Auto-clone missing repos, `git fetch` existing repos, and update `vulns.git` |
+| `holmes collect [--since ...] [--until ...]` | Lightweight batched commit indexing + cross-repo dedup |
 | `holmes enrich -s ...` | Run enrichers (`trailers`, `github`, `vulns`, `lore`, `gerrit`) |
 | `holmes run [OPTIONS]` | End-to-end incremental pipeline |
 | `holmes status [--json]` | Repo freshness, dedup savings, evidence coverage, funnel counts |
@@ -79,6 +80,14 @@ uv run holmes view
 | `holmes export -o <PATH>` | Export `jsonl` / `csv` with `--profile slim\|standard\|full` and `--with-full-source` |
 | `holmes sample -o <PATH>` | Stratified random audit sample across funnel stages |
 | `holmes view` | Launch SQLite-backed web review UI (`j`/`k`, `1`/`2`/`3`, `t`) |
+
+## Customizing Repositories & Target Commits
+
+Use `holmes.toml` (see [holmes.example.toml](holmes.example.toml)):
+
+- **`[[repos]]`**: specify local `path` or `remote_url` (missing repos with `auto_clone = true` are cloned automatically by `holmes sync`), `paths`, `ext`, `refs`, `all_refs`, `no_merges`, `ingest_prs`, `ingest_releases`, and per-repo `domain_hint`.
+- **`[filter]`**: deterministic pre-LLM rules — `include_keywords` (`boost` or `require` mode), `fast_track_keywords`, `exclude_keywords`, `include_paths` / `exclude_paths`, `include_authors` / `exclude_authors`, `security_labels`, `bug_labels`, `require_fixes_or_cve`, and `since` / `until`. Changing any `[filter]` option automatically invalidates cached rule verdicts.
+- **`[prompt]`**: customize what the LLM looks for — `target`, `include_criteria`, `exclude_criteria`, `extra_instructions`, custom `layers` / `fix_kinds` vocabularies, or custom `screen_template` / `verify_template` files. Changing any `[prompt]` option automatically updates `prompt_hash` so cached verdicts never go stale.
 
 ## Configuration
 

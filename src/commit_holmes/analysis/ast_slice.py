@@ -10,7 +10,12 @@ from pathlib import Path
 from tree_sitter import Language, Node, Parser
 from tree_sitter_c import language as c_language
 
-from commit_holmes.analysis.rules import is_code_path, is_noise_path, is_test_path
+from commit_holmes.analysis.rules import (
+    is_code_path,
+    is_noise_path,
+    is_test_path,
+    matches_path_pattern,
+)
 from commit_holmes.models import CodeSlice, FileChange, FunctionSlice
 
 _C_EXTS = frozenset({".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"})
@@ -284,6 +289,7 @@ def build_code_slice(
     max_func_chars: int = 6_000,
     max_functions: int = 12,
     input_hash: str = "",
+    exclude_paths: Sequence[str] = (),
 ) -> CodeSlice:
     """Build a compact CodeSlice (prioritized trimmed diff + changed C functions)."""
     ordered = sorted(files, key=_diff_priority)
@@ -294,7 +300,7 @@ def build_code_slice(
         if f.is_binary or f.is_too_large or not f.diff:
             continue
         path = f.display_path
-        if is_noise_path(path):
+        if is_noise_path(path) or (exclude_paths and matches_path_pattern(path, exclude_paths)):
             continue
         file_diffs[path] = f.diff
         if used >= max_diff_chars:
@@ -318,7 +324,7 @@ def build_code_slice(
         if f.is_binary or f.is_too_large or not f.diff:
             continue
         path = f.display_path
-        if is_noise_path(path):
+        if is_noise_path(path) or (exclude_paths and matches_path_pattern(path, exclude_paths)):
             continue
         before, after = blobs.get(path, (None, None))
         for fn in slice_changed_functions(

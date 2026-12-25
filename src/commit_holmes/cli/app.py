@@ -141,6 +141,29 @@ def init(
         "json_mode = true",
         'cache_dir = ".holmes/llm_cache"',
         "",
+        "# Optional deterministic commit filtering rules:",
+        "# [filter]",
+        '# include_keywords = ["race", "uaf", "deadlock", "overflow", "leak"]',
+        '# include_mode = "boost"  # or "require" to drop non-matching commits before LLM',
+        '# fast_track_keywords = ["cve-", "use-after-free"]',
+        '# exclude_keywords = ["typo", "formatting", "bump version"]',
+        "# include_paths = []",
+        '# exclude_paths = ["Documentation/", "tests/"]',
+        '# exclude_authors = ["dependabot", "copybara"]',
+        "# require_fixes_or_cve = false",
+        '# since = "2024-01-01"',
+        "",
+        "# Optional custom LLM screening / verification criteria:",
+        "# [prompt]",
+        '# target = "Security vulnerabilities and real runtime bug fixes"',
+        '# include_criteria = ["Memory safety (UAF/OOB/NULL)", "Concurrency / locking bugs"]',
+        '# exclude_criteria = ["Pure features", "Performance tuning", "Refactors"]',
+        '# extra_instructions = ""',
+        '# layers = ["kernel_driver", "firmware_interface", "userspace_shim", "other"]',
+        '# fix_kinds = ["vuln_fix", "bug_fix", "hardening", "feature", "refactor", "other"]',
+        '# screen_template = "prompts/screen.txt"',
+        '# verify_template = "prompts/verify.txt"',
+        "",
     ]
 
     repos = _discover_repos(scan_dir.resolve()) if scan_dir else []
@@ -175,6 +198,103 @@ def init(
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text("\n".join(lines), encoding="utf-8")
     console.print(f"[green]Wrote[/green] {config_path} ({len(repos)} repo(s) discovered)")
+
+
+def _infer_repo_name(target: str) -> str:
+    cleaned = target.rstrip("/").split("/")[-1].split(":")[-1]
+    return cleaned[:-4] if cleaned.endswith(".git") else cleaned
+
+
+def _toml_list(items: list[str]) -> str:
+    return "[" + ", ".join(json.dumps(x) for x in items) + "]"
+
+
+@app.command()
+def add(
+    target: Annotated[
+        str,
+        typer.Argument(help="Local repository path or remote Git URL (https/ssh/file)."),
+    ],
+    config_path: ConfigOpt = None,
+    name: Annotated[str | None, typer.Option("--name", "-n", help="Repository name.")] = None,
+    dest: Annotated[
+        Path | None,
+        typer.Option("--path", help="Local clone path (used when TARGET is a remote URL)."),
+    ] = None,
+    paths: Annotated[
+        list[str] | None, typer.Option("--paths", help="Restrict scanning to subdir(s).")
+    ] = None,
+    ext: Annotated[
+        list[str] | None, typer.Option("--ext", help="Restrict to file suffix(es), e.g. .c.")
+    ] = None,
+    ref: Annotated[list[str] | None, typer.Option("--ref", help="Explicit git ref(s).")] = None,
+    all_refs: Annotated[bool, typer.Option("--all-refs", help="Scan all refs/branches.")] = False,
+    include_merges: Annotated[
+        bool, typer.Option("--include-merges", help="Include merge commits.")
+    ] = False,
+    ingest_prs: Annotated[
+        bool, typer.Option("--ingest-prs", help="Ingest merged GitHub PRs directly.")
+    ] = False,
+    ingest_releases: Annotated[
+        bool, typer.Option("--ingest-releases", help="Ingest GitHub releases directly.")
+    ] = False,
+    domain_hint: Annotated[
+        str, typer.Option("--domain-hint", help="Per-repo domain context hint for Stage B LLM.")
+    ] = "",
+) -> None:
+    """Add a local repository or remote Git URL to ``holmes.toml``."""
+    cfg_file = config_path or Path(DEFAULT_CONFIG_NAME)
+    if not cfg_file.exists():
+        init(config_path=cfg_file)
+
+    is_url = "://" in target or target.startswith("git@")
+    if is_url:
+        remote_url = sanitize_remote_url(target)
+        repo_name = name or _infer_repo_name(remote_url)
+        repo_path = dest if dest is not None else Path(".holmes/repos") / repo_name
+    else:
+        local = Path(target).resolve()
+        if not local.is_dir():
+            err_console.print(f"[red]Directory not found:[/red] {local}")
+            raise typer.Exit(2)
+        repo_name = name or local.name
+        repo_path = local
+        remote_url = sanitize_remote_url(get_remote_url(local))
+
+    existing_cfg = load_config(cfg_file)
+    if any(r.name == repo_name for r in existing_cfg.repos):
+        err_console.print(f"[red]Repo already configured:[/red] {repo_name} in {cfg_file}")
+        raise typer.Exit(2)
+
+    block = [
+        "",
+        "[[repos]]",
+        f"name = {json.dumps(repo_name)}",
+        f"path = {json.dumps(repo_path.as_posix())}",
+        f"remote_url = {json.dumps(remote_url)}",
+        'forge = "auto"',
+        f"paths = {_toml_list(list(paths or []))}",
+    ]
+    if ext:
+        block.append(f"ext = {_toml_list(list(ext))}")
+    if ref:
+        block.append(f"refs = {_toml_list(list(ref))}")
+    if all_refs:
+        block.append("all_refs = true")
+    block.append(f"no_merges = {'false' if include_merges else 'true'}")
+    block.append("allow_partial = true")
+    block.append("auto_clone = true")
+    if ingest_prs:
+        block.append("ingest_prs = true")
+    if ingest_releases:
+        block.append("ingest_releases = true")
+    if domain_hint:
+        block.append(f"domain_hint = {json.dumps(domain_hint)}")
+    block.append("")
+
+    with cfg_file.open("a", encoding="utf-8") as handle:
+        handle.write("\n".join(block))
+    console.print(f"[green]Added[/green] repo [bold]{repo_name}[/bold] -> {cfg_file}")
 
 
 @app.command()
@@ -270,12 +390,15 @@ def collect(
     since: Annotated[
         str | None, typer.Option("--since", help="Git --since filter (e.g. 90d).")
     ] = None,
+    until: Annotated[
+        str | None, typer.Option("--until", help="Git --until filter (e.g. 2026-12-01).")
+    ] = None,
     limit: Annotated[int | None, typer.Option("--limit", help="Max commits per repo.")] = None,
 ) -> None:
     """Incrementally index commits (no full blobs) and deduplicate across repos."""
     cfg = _load(config, db)
     with HolmesStore(cfg.db_path) as store:
-        res = run_collect(cfg, store, repo_names=repo, since=since, limit=limit)
+        res = run_collect(cfg, store, repo_names=repo, since=since, until=until, limit=limit)
     table = Table(title="Collect Summary")
     table.add_column("Repo")
     table.add_column("Status")

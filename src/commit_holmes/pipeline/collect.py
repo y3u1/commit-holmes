@@ -39,12 +39,15 @@ def run_collect(
     *,
     repo_names: Sequence[str] | None = None,
     since: str | None = None,
+    until: str | None = None,
     limit: int | None = None,
 ) -> CollectResult:
     """Incrementally index commits (no full blobs) and reconcile cross-repo change units."""
     result = CollectResult()
     wanted = set(repo_names) if repo_names else None
     newly_inserted_commits: list[CommitRecord] = []
+    eff_since = since or config.filter.since
+    eff_until = until or config.filter.until
 
     for rcfg in config.repos:
         if rcfg.skip or (wanted is not None and rcfg.name not in wanted):
@@ -72,7 +75,8 @@ def run_collect(
                 all_refs=rcfg.all_refs,
                 refs=rcfg.refs,
                 paths=rcfg.paths,
-                since=since,
+                since=eff_since,
+                until=eff_until,
                 limit=limit,
             )
             known = store.get_known_shas(repo_id)

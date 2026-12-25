@@ -18,6 +18,8 @@ from commit_holmes.analysis.fingerprints import (
 from commit_holmes.analysis.llm_client import LLMClient
 from commit_holmes.analysis.prompts import (
     PROMPT_VERSION,
+    build_screen_system,
+    build_verify_system,
     screen_messages,
     screen_prompt_hash,
     verify_messages,
@@ -42,6 +44,7 @@ from commit_holmes.models import (
     Evidence,
     ScreenVerdict,
     VerifyVerdict,
+    validate_verify_verdict,
 )
 from commit_holmes.store.repository import HolmesStore
 
@@ -101,14 +104,14 @@ def run_rules(
             else None
         )
         evidences = store.get_evidences(unit.id)
-        r_hash = rule_input_hash(unit, commit, evidences, PROMPT_VERSION)
+        r_hash = rule_input_hash(unit, commit, evidences, PROMPT_VERSION, filter_cfg=config.filter)
         prev = existing.get(unit.id)
         if prev is not None and prev.get("input_hash") == r_hash:
             action = str((prev.get("result") or {}).get("action") or "screen")
             if action in counts:
                 counts[action] += 1
             continue
-        verdict = evaluate_rules(unit, commit, evidences)
+        verdict = evaluate_rules(unit, commit, evidences, filter_cfg=config.filter)
         counts[verdict.action] += 1
         pending_writes.append(
             {
@@ -137,7 +140,8 @@ def run_screen(
 ) -> RunSummary:
     """Run Stage A LLM screening on units with rule action ``screen``."""
     model = llm_client.config.model
-    phash = screen_prompt_hash()
+    screen_sys = build_screen_system(config.prompt, domain=config.domain)
+    phash = screen_prompt_hash(screen_sys)
     rule_map = store.get_verdicts_map("rule")
     done_keys = store.get_verdict_keys("screen", model=model, status="ok")
     units = store.list_units(repo_names=repo_names)
@@ -165,7 +169,7 @@ def run_screen(
     ) -> TaskOutcome[ScreenVerdict]:
         unit, commit, evidences, _sc_hash = item
         res = llm_client.chat_json(
-            screen_messages(unit, commit, evidences),
+            screen_messages(unit, commit, evidences, system_text=screen_sys),
             validator=ScreenVerdict.model_validate,
         )
         if res.error is not None or res.data is None:
@@ -254,6 +258,7 @@ def materialize_code_slices(
             max_file_bytes=config.max_file_bytes,
             max_diff_chars=config.max_diff_chars,
             max_func_chars=config.max_func_chars,
+            exclude_paths=config.filter.exclude_paths,
         )
         cached = store.get_code_slice(unit.id, expected_input_hash=s_hash)
         if cached is not None:
@@ -316,6 +321,7 @@ def materialize_code_slices(
                     max_diff_chars=config.max_diff_chars,
                     max_func_chars=config.max_func_chars,
                     input_hash=s_hash,
+                    exclude_paths=config.filter.exclude_paths,
                 )
                 store.upsert_code_slice(code_slice)
                 slices[unit.id] = code_slice
@@ -361,7 +367,13 @@ def run_verify(
             candidates.append(unit)
 
     repo_filters = resolve_repo_filters(config, store)
+    repo_cfg_by_name = {r.name: r for r in config.repos}
+    repo_name_by_id = {int(r["id"]): str(r["name"]) for r in store.list_repos()}
+    allowed_layers = config.prompt.resolved_layers()
+    allowed_fix_kinds = config.prompt.resolved_fix_kinds()
+
     repo_ctx_cache: dict[int, str] = {}
+    verify_sys_cache: dict[int, str] = {}
     prompt_hash_cache: dict[int, str] = {}
     for repo_id in {u.canonical_repo_id for u in candidates}:
         rf = repo_filters.get(repo_id)
@@ -374,7 +386,15 @@ def run_verify(
                 repo_ctx_cache[repo_id] = build_repo_context(repo_path, paths=paths, ref=ctx_ref)
             except GitError:
                 repo_ctx_cache[repo_id] = ""
-        prompt_hash_cache[repo_id] = verify_prompt_hash(repo_ctx_cache[repo_id])
+        rcfg = repo_cfg_by_name.get(repo_name_by_id.get(repo_id, ""))
+        sys_text = build_verify_system(
+            config.prompt,
+            repo_ctx=repo_ctx_cache[repo_id],
+            domain=config.domain,
+            domain_hint=rcfg.domain_hint if rcfg else "",
+        )
+        verify_sys_cache[repo_id] = sys_text
+        prompt_hash_cache[repo_id] = verify_prompt_hash(system_text=sys_text)
 
     # Walk candidates and only collect unverified ones (with refreshed CodeSlices) up to limit.
     todo: list[
@@ -400,15 +420,21 @@ def run_verify(
             continue
         todo.append((unit, commit, evidences, code_slice, repo_ctx, phash, v_hash))
 
+    def _validate_verify(data: dict) -> VerifyVerdict:
+        return validate_verify_verdict(
+            data, allowed_layers=allowed_layers, allowed_fix_kinds=allowed_fix_kinds
+        )
+
     def worker(
         item: tuple[
             ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str, str
         ],
     ) -> TaskOutcome[VerifyVerdict]:
         unit, commit, evidences, code_slice, repo_ctx, _phash, _vh = item
+        sys_text = verify_sys_cache[unit.canonical_repo_id]
         res = llm_client.chat_json(
-            verify_messages(unit, commit, evidences, code_slice, repo_ctx),
-            validator=VerifyVerdict.model_validate,
+            verify_messages(unit, commit, evidences, code_slice, repo_ctx, system_text=sys_text),
+            validator=_validate_verify,
         )
         if res.error is not None or res.data is None:
             return TaskOutcome(
@@ -418,8 +444,8 @@ def run_verify(
                 cached_tokens=res.cached_tokens,
             )
         try:
-            verdict = VerifyVerdict.model_validate(res.data)
-        except ValidationError as exc:
+            verdict = _validate_verify(res.data)
+        except (ValidationError, ValueError) as exc:
             return TaskOutcome(
                 error=f"schema error: {exc}",
                 prompt_tokens=res.prompt_tokens,

@@ -5,11 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from commit_holmes.models import ChangeUnit, CodeSlice, CommitRecord, Evidence
 
+if TYPE_CHECKING:
+    from commit_holmes.config import FilterConfig
+
 SLICE_VERSION = "2"
+
+
+def filter_fingerprint(filter_cfg: FilterConfig | None) -> str:
+    """Deterministic fingerprint of the active ``[filter]`` configuration."""
+    if filter_cfg is None:
+        return "default"
+    return _digest(filter_cfg.model_dump(mode="json"))
 
 
 def _digest(payload: Any) -> str:
@@ -44,6 +54,7 @@ def code_slice_input_hash(
     max_file_bytes: int,
     max_diff_chars: int,
     max_func_chars: int,
+    exclude_paths: Sequence[str] = (),
 ) -> str:
     """Fingerprint identifying the exact inputs that produce a CodeSlice."""
     return _digest(
@@ -52,6 +63,7 @@ def code_slice_input_hash(
             "repo_id": canonical_repo_id,
             "sha": canonical_sha,
             "paths": list(paths),
+            "exclude_paths": list(exclude_paths),
             "ext": list(ext),
             "max_file_bytes": max_file_bytes,
             "max_diff_chars": max_diff_chars,
@@ -90,11 +102,14 @@ def rule_input_hash(
     commit: CommitRecord | None,
     evidences: Sequence[Evidence],
     prompt_version: str,
+    *,
+    filter_cfg: FilterConfig | None = None,
 ) -> str:
     """Fingerprint for deterministic pre-screening rules."""
     return _digest(
         {
             "v": prompt_version,
+            "filter": filter_fingerprint(filter_cfg),
             "kind": unit.kind,
             "is_seed": unit.is_seed,
             "seed_reason": unit.seed_reason,

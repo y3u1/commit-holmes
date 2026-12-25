@@ -19,6 +19,32 @@ timeout = 60.0
 json_mode = true
 cache_dir = ".holmes/llm_cache"
 
+# Optional deterministic commit filtering rules
+[filter]
+include_keywords = ["race", "uaf", "deadlock", "overflow", "leak", "null", "oob"]
+include_mode = "boost"       # "boost" (default) or "require" (drop non-matching before LLM)
+fast_track_keywords = ["use-after-free", "cve-"]
+exclude_keywords = ["typo", "formatting", "bump version"]
+include_paths = []
+exclude_paths = ["Documentation/", "tests/"]
+exclude_authors = ["dependabot", "copybara"]
+security_labels = ["vuln", "security-fix"]
+bug_labels = []
+require_fixes_or_cve = false
+# since = "2024-01-01"
+# until = "2026-12-31"
+
+# Optional custom LLM criteria / taxonomy / template files
+# [prompt]
+# target = "Linux NPU / DRM kernel driver vulnerabilities and runtime bug fixes"
+# include_criteria = ["Memory safety (UAF/OOB/NULL)", "Concurrency / locking bugs"]
+# exclude_criteria = ["Pure features", "Performance tuning", "Behavior-preserving refactors"]
+# extra_instructions = "Write the reason field in concise Simplified Chinese."
+# layers = ["kernel_driver", "firmware_interface", "userspace_shim", "test_or_tool", "other"]
+# fix_kinds = ["vuln_fix", "bug_fix", "hardening", "feature", "refactor", "other"]
+# screen_template = "prompts/screen.txt"
+# verify_template = "prompts/verify.txt"
+
 # Example 1: GitHub driver repo (automatic commit -> PR / Issue enrichment)
 [[repos]]
 name = "xdna-driver"

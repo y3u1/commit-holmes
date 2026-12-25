@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from commit_holmes.config import HolmesConfig
-from commit_holmes.git.plumbing import GitError, check_repo, sync_repo
+from commit_holmes.git.plumbing import GitError, check_repo, clone_repo, sync_repo
 from commit_holmes.sources.vulns import sync_vulns_repo
 from commit_holmes.store.repository import HolmesStore
 
@@ -25,7 +25,7 @@ def run_sync(
     repo_names: Sequence[str] | None = None,
     sync_vulns: bool = True,
 ) -> SyncResult:
-    """Incrementally fetch configured Git repos and optional ``vulns.git``."""
+    """Incrementally fetch configured Git repos (auto-cloning missing ones) and ``vulns.git``."""
     result = SyncResult()
     wanted = set(repo_names) if repo_names else None
 
@@ -33,6 +33,20 @@ def run_sync(
         if rcfg.skip or (wanted is not None and rcfg.name not in wanted):
             continue
         repo_id = store.upsert_repo(rcfg)
+        if not rcfg.path.exists():
+            if rcfg.remote_url and rcfg.auto_clone:
+                try:
+                    head_sha = clone_repo(
+                        rcfg.remote_url, rcfg.path, allow_partial=rcfg.allow_partial
+                    )
+                    store.update_repo_sync(repo_id, head_sha)
+                    result.repos.append(
+                        {"repo": rcfg.name, "status": "cloned", "detail": head_sha[:10]}
+                    )
+                except GitError as exc:
+                    result.repos.append({"repo": rcfg.name, "status": "error", "detail": str(exc)})
+                    result.errors += 1
+                continue
         problem = check_repo(rcfg.path, allow_partial=rcfg.allow_partial)
         if problem is not None:
             result.repos.append({"repo": rcfg.name, "status": "error", "detail": problem})

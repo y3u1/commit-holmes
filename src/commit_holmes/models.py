@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -162,11 +163,30 @@ class VerifyVerdict(BaseModel):
     is_code_change: bool
     is_target_related: bool
     is_vuln_fix: bool
-    fix_kind: FixKind
+    fix_kind: str
     is_rollup: bool = False
-    layer: Layer
+    layer: str
     core_files: list[str] = Field(default_factory=list)
     reason: str = ""
+
+
+def validate_verify_verdict(
+    data: dict[str, Any],
+    *,
+    allowed_layers: Sequence[str],
+    allowed_fix_kinds: Sequence[str],
+) -> VerifyVerdict:
+    """Validate a Stage B LLM verdict against active layer/fix_kind vocabularies."""
+    verdict = VerifyVerdict.model_validate(data)
+    layer = verdict.layer.strip().lower()
+    fix_kind = verdict.fix_kind.strip().lower()
+    layer_set = {x.strip().lower() for x in allowed_layers}
+    kind_set = {x.strip().lower() for x in allowed_fix_kinds}
+    if layer_set and layer not in layer_set:
+        raise ValueError(f"invalid layer {layer!r}; expected one of {sorted(layer_set)}")
+    if kind_set and fix_kind not in kind_set:
+        raise ValueError(f"invalid fix_kind {fix_kind!r}; expected one of {sorted(kind_set)}")
+    return verdict.model_copy(update={"layer": layer, "fix_kind": fix_kind})
 
 
 class ReviewRecord(BaseModel):

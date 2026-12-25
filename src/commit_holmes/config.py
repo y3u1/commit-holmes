@@ -15,6 +15,22 @@ DEFAULT_CONFIG_NAME = "holmes.toml"
 DEFAULT_DB_PATH = Path(".holmes/holmes.db")
 DEFAULT_LAYERS = ["kernel_driver", "firmware_interface"]
 DEFAULT_FIX_KINDS = ["vuln_fix", "bug_fix"]
+BUILTIN_ALL_LAYERS: tuple[str, ...] = (
+    "kernel_driver",
+    "firmware_interface",
+    "userspace_shim",
+    "test_or_tool",
+    "docs_or_build",
+    "other",
+)
+BUILTIN_ALL_FIX_KINDS: tuple[str, ...] = (
+    "vuln_fix",
+    "bug_fix",
+    "hardening",
+    "feature",
+    "refactor",
+    "other",
+)
 
 _GITHUB_HTTPS_RE = re.compile(r"https?://(?:[^@/]+@)?github\.com/([^/\s]+)/([^/\s#?]+)")
 _GITHUB_SSH_RE = re.compile(r"(?:ssh://)?git@github\.com[:/]([^/\s]+)/([^/\s#?]+)")
@@ -35,6 +51,7 @@ class RepoConfig(BaseModel):
     all_refs: bool = False
     no_merges: bool = True
     allow_partial: bool = True
+    auto_clone: bool = True
     ingest_prs: bool = False
     ingest_releases: bool = False
     skip: bool = False
@@ -78,6 +95,47 @@ class LLMSettings(BaseModel):
     cache_dir: Path | None = Path(".holmes/llm_cache")
 
 
+class FilterConfig(BaseModel):
+    """Declarative deterministic commit filtering rules (``[filter]``)."""
+
+    include_keywords: list[str] = Field(default_factory=list)
+    include_mode: Literal["boost", "require"] = "boost"
+    fast_track_keywords: list[str] = Field(default_factory=list)
+    exclude_keywords: list[str] = Field(default_factory=list)
+    include_paths: list[str] = Field(default_factory=list)
+    exclude_paths: list[str] = Field(default_factory=list)
+    include_authors: list[str] = Field(default_factory=list)
+    exclude_authors: list[str] = Field(default_factory=list)
+    security_labels: list[str] = Field(default_factory=list)
+    bug_labels: list[str] = Field(default_factory=list)
+    require_fixes_or_cve: bool = False
+    since: str | None = None
+    until: str | None = None
+
+
+class PromptConfig(BaseModel):
+    """Declarative LLM screening/verification criteria (``[prompt]``)."""
+
+    target: str = ""
+    include_criteria: list[str] = Field(default_factory=list)
+    exclude_criteria: list[str] = Field(default_factory=list)
+    extra_instructions: str = ""
+    layers: list[str] = Field(default_factory=list)
+    fix_kinds: list[str] = Field(default_factory=list)
+    screen_template: Path | None = None
+    verify_template: Path | None = None
+
+    def resolved_layers(self) -> tuple[str, ...]:
+        if self.layers:
+            return tuple(dict.fromkeys(x.strip().lower() for x in self.layers if x.strip()))
+        return BUILTIN_ALL_LAYERS
+
+    def resolved_fix_kinds(self) -> tuple[str, ...]:
+        if self.fix_kinds:
+            return tuple(dict.fromkeys(x.strip().lower() for x in self.fix_kinds if x.strip()))
+        return BUILTIN_ALL_FIX_KINDS
+
+
 class HolmesConfig(BaseModel):
     """Top-level CommitHolmes configuration."""
 
@@ -89,6 +147,8 @@ class HolmesConfig(BaseModel):
     min_conf: int = Field(default=3, ge=1, le=5)
     default_layers: list[str] = Field(default_factory=lambda: list(DEFAULT_LAYERS))
     default_fix_kinds: list[str] = Field(default_factory=lambda: list(DEFAULT_FIX_KINDS))
+    filter: FilterConfig = Field(default_factory=FilterConfig)
+    prompt: PromptConfig = Field(default_factory=PromptConfig)
     vulns: VulnsConfig = Field(default_factory=VulnsConfig)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     repos: list[RepoConfig] = Field(default_factory=list)
@@ -173,6 +233,10 @@ def load_config(
     cfg.vulns.path = _resolve_relative(cfg.vulns.path, config_dir)
     if cfg.llm.cache_dir is not None:
         cfg.llm.cache_dir = _resolve_relative(cfg.llm.cache_dir, config_dir)
+    if cfg.prompt.screen_template is not None:
+        cfg.prompt.screen_template = _resolve_relative(cfg.prompt.screen_template, config_dir)
+    if cfg.prompt.verify_template is not None:
+        cfg.prompt.verify_template = _resolve_relative(cfg.prompt.verify_template, config_dir)
 
     for repo in cfg.repos:
         repo.path = _resolve_relative(repo.path, config_dir)

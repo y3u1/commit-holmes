@@ -259,6 +259,43 @@ def snapshot_refs_state(
     return hashlib.sha256("\n".join(resolved).encode("utf-8")).hexdigest()
 
 
+def clone_repo(
+    remote_url: str,
+    dest: Path,
+    *,
+    allow_partial: bool = True,
+) -> str:
+    """Clone ``remote_url`` to ``dest`` (no-checkout blobless for remote partial clones)."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    is_local = remote_url.startswith("file://") or Path(remote_url).exists()
+    cmd = ["git", "clone"]
+    if allow_partial and not is_local:
+        cmd.extend(["--filter=blob:none", "--no-checkout"])
+    cmd.extend([remote_url, str(dest)])
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        detail = stderr or f"exit {proc.returncode}"
+        raise GitError(f"git clone {sanitize_remote_url(remote_url)} failed: {detail}")
+    try:
+        return snapshot_refs_state(dest)
+    except GitError:
+        return get_head_sha(dest)
+
+
 def sync_repo(
     repo: Path,
     *,
@@ -296,6 +333,7 @@ def list_commits(
     refs: Sequence[str] = (),
     paths: Sequence[str] = (),
     since: str | None = None,
+    until: str | None = None,
     limit: int | None = None,
 ) -> list[str]:
     """List commit SHAs (newest -> oldest) matching filters."""
@@ -304,6 +342,8 @@ def list_commits(
         args.append("--no-merges")
     if since:
         args += ["--since", since]
+    if until:
+        args += ["--until", until]
     if limit is not None:
         args += ["-n", str(limit)]
     args.extend(resolve_target_refs(repo, refs=refs, all_refs=all_refs))
