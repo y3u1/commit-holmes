@@ -53,3 +53,15 @@ def test_viewer_api_roundtrip(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         store.close()
+
+
+def test_viewer_selection_race_js() -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        return
+    script = Path(__file__).with_name("test_viewer_selection.cjs")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

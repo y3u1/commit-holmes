@@ -23,7 +23,7 @@ from commit_holmes.config import (
     load_config,
     resolve_github_token,
 )
-from commit_holmes.git.plumbing import get_remote_url, is_kernel_monorepo
+from commit_holmes.git.plumbing import get_remote_url, is_kernel_monorepo, sanitize_remote_url
 from commit_holmes.pipeline.collect import run_collect
 from commit_holmes.pipeline.enrich import run_enrich
 from commit_holmes.pipeline.export import run_export
@@ -156,7 +156,7 @@ def init(
         ]
     else:
         for repo in repos:
-            remote = get_remote_url(repo)
+            remote = sanitize_remote_url(get_remote_url(repo))
             is_kernel = is_kernel_monorepo(repo)
             lines += [
                 "[[repos]]",
@@ -347,6 +347,8 @@ def enrich(
         for note in st.notes:
             err_console.print(f"[yellow][{st.source}][/yellow] {note}")
     console.print(table)
+    if any(st.errors > 0 for st in stats_list):
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -375,21 +377,37 @@ def run(
     """Run incremental pipeline: (sync) -> collect -> (enrich) -> rules -> (LLM) -> (export)."""
     cfg = _load(config, db)
     sources = tuple(source) if source else DEFAULT_SOURCES
+    had_errors = False
     with HolmesStore(cfg.db_path) as store:
         if do_sync:
             sres = run_sync(cfg, store, repo_names=repo)
             console.print(f"[cyan]sync:[/cyan] {len(sres.repos)} repos, vulns={sres.vulns_status}")
+            if sres.errors:
+                had_errors = True
+                for row in sres.repos:
+                    if row.get("status") == "error":
+                        err_console.print(f"[red][sync:{row['repo']}][/red] {row['detail']}")
 
         cres = run_collect(cfg, store, repo_names=repo, limit=limit)
         console.print(
             f"[cyan]collect:[/cyan] new={cres.new_commits} "
             f"unique_units={cres.dedup_stats.get('unique_units', 0)}"
         )
+        if cres.errors:
+            had_errors = True
+            for r in cres.repos:
+                if r.get("status") in ("error", "skipped"):
+                    err_console.print(f"[red][collect:{r['repo']}][/red] {r.get('detail', '')}")
 
         if do_enrich:
             estats = run_enrich(cfg, store, sources=sources, repo_names=repo, limit=limit)
             parts = [f"{s.source}={s.evidences_added}ev/{s.seeds_marked}seed" for s in estats]
             console.print("[cyan]enrich:[/cyan] " + ", ".join(parts))
+            for st in estats:
+                if st.errors:
+                    had_errors = True
+                for note in st.notes:
+                    err_console.print(f"[yellow][enrich:{st.source}][/yellow] {note}")
 
         rule_counts = run_rules(cfg, store, repo_names=repo)
         console.print(
@@ -416,6 +434,9 @@ def run(
         if export_path is not None:
             count = run_export(cfg, store, export_path, repo_names=repo, min_conf=min_conf)
             console.print(f"[green]exported[/green] {count} record(s) -> {export_path}")
+
+    if had_errors:
+        raise typer.Exit(1)
 
 
 @app.command()

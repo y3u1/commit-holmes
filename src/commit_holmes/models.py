@@ -134,6 +134,7 @@ class CodeSlice(BaseModel):
     core_diff: str = ""
     changed_functions: list[FunctionSlice] = Field(default_factory=list)
     file_diffs: dict[str, str] = Field(default_factory=dict)
+    input_hash: str = ""
 
 
 class RuleVerdict(BaseModel):

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from commit_holmes.git.plumbing import GitError, git
+from commit_holmes.git.plumbing import GitError, git, resolve_context_ref
 
 _IGNORED_COMPONENTS = frozenset(
     {
@@ -48,8 +48,9 @@ def _visible_paths(
     *,
     max_depth: int,
     paths: Sequence[str] = (),
+    ref: str = "HEAD",
 ) -> list[list[str]]:
-    cmd = ["ls-tree", "-r", "--name-only", "-z", "HEAD"]
+    cmd = ["ls-tree", "-r", "--name-only", "-z", ref]
     if paths:
         cmd.append("--")
         cmd.extend(paths)
@@ -114,10 +115,10 @@ def _cap_lines(lines: list[str], *, budget: int) -> list[str]:
     return [*lines[: budget - 1], _TRUNCATED_MARKER]
 
 
-def _readme_text(repo: Path, *, max_chars: int) -> str | None:
+def _readme_text(repo: Path, *, max_chars: int, ref: str = "HEAD") -> str | None:
     for name in _README_NAMES:
         try:
-            data = git(repo, "show", f"HEAD:{name}")
+            data = git(repo, "show", f"{ref}:{name}")
         except GitError:
             continue
         return data.decode("utf-8", errors="replace")[: max(0, max_chars)]
@@ -132,10 +133,12 @@ def build_repo_context(
     max_lines: int = 200,
     readme_chars: int = 4000,
     paths: Sequence[str] = (),
+    ref: str | None = None,
 ) -> str:
     """Build deterministic tracked tree + README excerpt for ``repo``."""
     repo = Path(repo)
-    visible = _visible_paths(repo, max_depth=max_depth, paths=paths)
+    target_ref = ref or resolve_context_ref(repo)
+    visible = _visible_paths(repo, max_depth=max_depth, paths=paths, ref=target_ref)
     tree = _tree_lines(_build_tree(visible), max_entries_per_dir=max_entries_per_dir)
     header = (
         "## Repository context",
@@ -143,7 +146,7 @@ def build_repo_context(
         f"### Tracked files (depth <= {max_depth})",
     )
     lines = [*header, *_cap_lines(tree, budget=max_lines - len(header) - 1)]
-    readme = _readme_text(repo, max_chars=readme_chars)
+    readme = _readme_text(repo, max_chars=readme_chars, ref=target_ref)
     if readme is not None:
         lines += ["", f"### README (first {readme_chars} chars)", readme]
     return "\n".join(lines) + "\n"

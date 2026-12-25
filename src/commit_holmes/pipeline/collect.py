@@ -14,11 +14,11 @@ from commit_holmes.git.plumbing import (
     fetch_commit_metas,
     fetch_patch_ids_batch,
     fetch_raw_files_batch,
-    get_head_sha,
     get_remote_url,
     is_kernel_monorepo,
     is_partial_repo,
     list_commits,
+    snapshot_refs_state,
 )
 from commit_holmes.git.trailers import parse_trailers
 from commit_holmes.models import CommitRecord
@@ -44,6 +44,7 @@ def run_collect(
     """Incrementally index commits (no full blobs) and reconcile cross-repo change units."""
     result = CollectResult()
     wanted = set(repo_names) if repo_names else None
+    newly_inserted_commits: list[CommitRecord] = []
 
     for rcfg in config.repos:
         if rcfg.skip or (wanted is not None and rcfg.name not in wanted):
@@ -113,10 +114,13 @@ def run_collect(
                     )
                 inserted = store.insert_commits(records)
                 result.new_commits += inserted
+                if inserted:
+                    newly_inserted_commits.extend(records)
             else:
                 inserted = 0
 
-            store.update_repo_sync(repo_id, get_head_sha(rcfg.path))
+            ref_state = snapshot_refs_state(rcfg.path, refs=rcfg.refs, all_refs=rcfg.all_refs)
+            store.update_repo_sync(repo_id, ref_state)
             result.repos.append(
                 {
                     "repo": rcfg.name,
@@ -130,11 +134,25 @@ def run_collect(
             result.repos.append({"repo": rcfg.name, "status": "error", "detail": str(exc)})
             result.errors += 1
 
-    # Reconcile cross-repo change units (preserving existing unit IDs!).
-    all_commits = store.iter_commits_for_dedup()
+    # Incremental cross-repo dedup: skip entirely when nothing new arrived.
+    if not newly_inserted_commits and not store.has_unlinked_commits():
+        total_commits, unique_units = store.count_commits_and_units()
+        result.dedup_stats = {
+            "created": 0,
+            "updated": 0,
+            "members_linked": 0,
+            "merged_units": 0,
+            "skipped_dedup": 1,
+            "total_commits": total_commits,
+            "unique_units": unique_units,
+        }
+        return result
+
+    affected = store.get_affected_commits_for_dedup(newly_inserted_commits)
     forge_by_repo = {int(r["id"]): str(r["forge"]) for r in store.list_repos()}
-    clusters = cluster_commits(all_commits, forge_by_repo=forge_by_repo)
+    clusters = cluster_commits(affected, forge_by_repo=forge_by_repo)
     result.dedup_stats = store.reconcile_change_units(clusters)
-    result.dedup_stats["total_commits"] = len(all_commits)
-    result.dedup_stats["unique_units"] = len(clusters)
+    total_commits, unique_units = store.count_commits_and_units()
+    result.dedup_stats["total_commits"] = total_commits
+    result.dedup_stats["unique_units"] = unique_units
     return result

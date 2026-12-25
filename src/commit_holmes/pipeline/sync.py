@@ -39,7 +39,7 @@ def run_sync(
             result.errors += 1
             continue
         try:
-            old_head, new_head = sync_repo(rcfg.path)
+            old_head, new_head = sync_repo(rcfg.path, refs=rcfg.refs, all_refs=rcfg.all_refs)
             store.update_repo_sync(repo_id, new_head)
             status = "updated" if old_head != new_head else "up_to_date"
             detail = (

@@ -142,6 +142,8 @@ class GitHubEnricher(BaseEnricher):
             for rcfg in ctx.config.repos:
                 if rcfg.skip or not (rcfg.ingest_prs or rcfg.ingest_releases):
                     continue
+                if ctx.repo_names is not None and rcfg.name not in ctx.repo_names:
+                    continue
                 gh_repo = rcfg.resolved_github_repo()
                 row = repo_rows.get(rcfg.name)
                 if not gh_repo or "/" not in gh_repo or row is None:
@@ -185,16 +187,42 @@ class GitHubEnricher(BaseEnricher):
             return False, False
 
         payload = resp.json()
-        if payload.get("errors"):
-            # Partial GraphQL errors still often include usable data.
-            msg = str(payload["errors"][0].get("message", ""))
-            if "rate limit" in msg.lower():
-                return False, True
+        errors = payload.get("errors") or []
+        errored_aliases: set[str] = set()
+        whole_batch_error = False
+        if errors:
+            for err in errors:
+                if not isinstance(err, dict):
+                    whole_batch_error = True
+                    continue
+                msg = str(err.get("message", ""))
+                if "rate limit" in msg.lower():
+                    return False, True
+                path = err.get("path")
+                if (
+                    isinstance(path, list)
+                    and len(path) >= 2
+                    and path[0] == "repository"
+                    and isinstance(path[1], str)
+                ):
+                    errored_aliases.add(path[1])
+                else:
+                    whole_batch_error = True
+            err_msg = str(errors[0].get("message", ""))[:200]
+            stats.notes.append(f"GitHub GraphQL error for {owner}/{repo}: {err_msg}")
 
-        repo_data = ((payload.get("data") or {}).get("repository")) or {}
+        data_obj = payload.get("data")
+        repo_data = data_obj.get("repository") if isinstance(data_obj, dict) else None
+        if whole_batch_error or not isinstance(repo_data, dict):
+            return False, False
+
         for idx, unit in enumerate(chunk):
+            alias = f"c{idx}"
+            if alias in errored_aliases:
+                stats.errors += 1
+                continue
             stats.checked += 1
-            node = repo_data.get(f"c{idx}")
+            node = repo_data.get(alias)
             if not isinstance(node, dict):
                 ctx.store.mark_enriched(unit.id, self.name, "not_found")
                 continue
@@ -277,10 +305,12 @@ class GitHubEnricher(BaseEnricher):
         try:
             resp = ctx.http_client.get(url, headers=_headers(ctx.github_token), timeout=30.0)
             if resp.status_code >= 400:
+                stats.errors += 1
                 stats.notes.append(f"releases HTTP {resp.status_code} for {rcfg.name}")
                 return
             releases: Any = resp.json()
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            stats.errors += 1
             stats.notes.append(f"releases fetch failed for {rcfg.name}: {exc}")
             return
         if not isinstance(releases, list):
@@ -334,10 +364,12 @@ class GitHubEnricher(BaseEnricher):
         try:
             resp = ctx.http_client.get(url, headers=_headers(ctx.github_token), timeout=30.0)
             if resp.status_code >= 400:
+                stats.errors += 1
                 stats.notes.append(f"pulls HTTP {resp.status_code} for {rcfg.name}")
                 return
             pulls: Any = resp.json()
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            stats.errors += 1
             stats.notes.append(f"pulls fetch failed for {rcfg.name}: {exc}")
             return
         if not isinstance(pulls, list):

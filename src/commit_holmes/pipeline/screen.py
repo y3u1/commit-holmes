@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from commit_holmes.analysis.ast_slice import build_code_slice
+from commit_holmes.analysis.fingerprints import (
+    code_slice_input_hash,
+    rule_input_hash,
+    screen_input_hash,
+    verify_input_hash,
+)
 from commit_holmes.analysis.llm_client import LLMClient
 from commit_holmes.analysis.prompts import (
     PROMPT_VERSION,
@@ -26,6 +33,7 @@ from commit_holmes.git.plumbing import (
     fetch_commit_diff_and_blobs,
     is_partial_repo,
     prefetch_blobs,
+    resolve_context_ref,
 )
 from commit_holmes.models import (
     ChangeUnit,
@@ -40,15 +48,52 @@ from commit_holmes.store.repository import HolmesStore
 _ZERO_SHA = "0" * 40
 
 
+def resolve_repo_filters(
+    config: HolmesConfig, store: HolmesStore
+) -> dict[int, tuple[Path, list[str], tuple[str, ...], list[str]]]:
+    """Return ``{repo_id: (local_path, paths, ext, refs)}`` with DB fallback for --db-only runs."""
+    cfg_by_name = {r.name: r for r in config.repos}
+    result: dict[int, tuple[Path, list[str], tuple[str, ...], list[str]]] = {}
+    for row in store.list_repos():
+        rid = int(row["id"])
+        name = str(row["name"])
+        rcfg = cfg_by_name.get(name)
+        db_cfg: dict = {}
+        try:
+            db_cfg = json.loads(str(row.get("config_json") or "{}"))
+        except ValueError:
+            db_cfg = {}
+        if rcfg is not None:
+            local_path = rcfg.path
+            paths = list(rcfg.paths)
+            ext = tuple(rcfg.ext)
+            refs = list(rcfg.refs)
+        else:
+            local_path = Path(str(row["local_path"]))
+            try:
+                paths = list(json.loads(str(row.get("paths_json") or "[]")))
+            except ValueError:
+                paths = []
+            ext = tuple(str(x) for x in (db_cfg.get("ext") or ()))
+            refs = [str(x) for x in (db_cfg.get("refs") or ())]
+        result[rid] = (local_path, paths, ext, refs)
+    return result
+
+
 def run_rules(
     config: HolmesConfig,
     store: HolmesStore,
     *,
     repo_names: Sequence[str] | None = None,
 ) -> dict[str, int]:
-    """Evaluate deterministic pre-screening rules on all matching units."""
+    """Evaluate deterministic pre-screening rules incrementally in a single batch transaction."""
     units = store.list_units(repo_names=repo_names)
+    existing = store.get_verdicts_map(
+        "rule", model="rules", prompt_hash=PROMPT_VERSION, status="ok"
+    )
     counts = {"fast_track": 0, "screen": 0, "drop": 0}
+    pending_writes: list[dict] = []
+
     for unit in units:
         commit = (
             store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
@@ -56,16 +101,28 @@ def run_rules(
             else None
         )
         evidences = store.get_evidences(unit.id)
+        r_hash = rule_input_hash(unit, commit, evidences, PROMPT_VERSION)
+        prev = existing.get(unit.id)
+        if prev is not None and prev.get("input_hash") == r_hash:
+            action = str((prev.get("result") or {}).get("action") or "screen")
+            if action in counts:
+                counts[action] += 1
+            continue
         verdict = evaluate_rules(unit, commit, evidences)
         counts[verdict.action] += 1
-        store.upsert_verdict(
-            unit_id=unit.id,
-            stage="rule",
-            model="rules",
-            prompt_hash=PROMPT_VERSION,
-            status="ok",
-            result=verdict.model_dump(),
+        pending_writes.append(
+            {
+                "unit_id": unit.id,
+                "stage": "rule",
+                "model": "rules",
+                "prompt_hash": PROMPT_VERSION,
+                "input_hash": r_hash,
+                "status": "ok",
+                "result": verdict.model_dump(),
+            }
         )
+
+    store.upsert_verdicts_batch(pending_writes)
     return counts
 
 
@@ -82,13 +139,11 @@ def run_screen(
     model = llm_client.config.model
     phash = screen_prompt_hash()
     rule_map = store.get_verdicts_map("rule")
-    done_map = store.get_verdicts_map("screen", model=model, prompt_hash=phash, status="ok")
+    done_keys = store.get_verdict_keys("screen", model=model, status="ok")
     units = store.list_units(repo_names=repo_names)
 
-    todo: list[tuple[ChangeUnit, CommitRecord | None, list[Evidence]]] = []
+    todo: list[tuple[ChangeUnit, CommitRecord | None, list[Evidence], str]] = []
     for unit in units:
-        if unit.id in done_map:
-            continue
         rule_res = (rule_map.get(unit.id) or {}).get("result") or {}
         if rule_res.get("action") != "screen":
             continue
@@ -98,15 +153,21 @@ def run_screen(
             else None
         )
         evidences = store.get_evidences(unit.id)
-        todo.append((unit, commit, evidences))
+        sc_hash = screen_input_hash(unit, commit, evidences)
+        if (unit.id, phash, sc_hash) in done_keys:
+            continue
+        todo.append((unit, commit, evidences, sc_hash))
         if limit is not None and len(todo) >= limit:
             break
 
     def worker(
-        item: tuple[ChangeUnit, CommitRecord | None, list[Evidence]],
+        item: tuple[ChangeUnit, CommitRecord | None, list[Evidence], str],
     ) -> TaskOutcome[ScreenVerdict]:
-        unit, commit, evidences = item
-        res = llm_client.chat_json(screen_messages(unit, commit, evidences))
+        unit, commit, evidences, _sc_hash = item
+        res = llm_client.chat_json(
+            screen_messages(unit, commit, evidences),
+            validator=ScreenVerdict.model_validate,
+        )
         if res.error is not None or res.data is None:
             return TaskOutcome(
                 error=res.error or "empty response",
@@ -132,16 +193,17 @@ def run_screen(
         )
 
     def on_result(
-        item: tuple[ChangeUnit, CommitRecord | None, list[Evidence]],
+        item: tuple[ChangeUnit, CommitRecord | None, list[Evidence], str],
         outcome: TaskOutcome[ScreenVerdict],
     ) -> None:
-        unit = item[0]
+        unit, _c, _e, sc_hash = item
         if outcome.error is not None or outcome.value is None:
             store.upsert_verdict(
                 unit_id=unit.id,
                 stage="screen",
                 model=model,
                 prompt_hash=phash,
+                input_hash=sc_hash,
                 status="error",
                 error=outcome.error or "unknown error",
                 prompt_tokens=outcome.prompt_tokens,
@@ -154,6 +216,7 @@ def run_screen(
                 stage="screen",
                 model=model,
                 prompt_hash=phash,
+                input_hash=sc_hash,
                 status="ok",
                 result=outcome.value.model_dump(),
                 prompt_tokens=outcome.prompt_tokens,
@@ -169,38 +232,49 @@ def materialize_code_slices(
     config: HolmesConfig,
     store: HolmesStore,
     units: Sequence[ChangeUnit],
+    *,
+    readers: dict[int, BlobReader] | None = None,
 ) -> dict[int, CodeSlice]:
-    """Lazily extract and cache trimmed diff + tree-sitter C function slices."""
+    """Lazily extract and cache input-fingerprinted trimmed diff + tree-sitter C slices."""
     slices: dict[int, CodeSlice] = {}
-    repo_cfg_by_name = {r.name: r for r in config.repos}
-    repo_rows = {int(r["id"]): r for r in store.list_repos()}
+    repo_filters = resolve_repo_filters(config, store)
 
-    missing_by_repo: dict[int, list[tuple[ChangeUnit, CommitRecord]]] = {}
+    missing_by_repo: dict[int, list[tuple[ChangeUnit, CommitRecord, str]]] = {}
     for unit in units:
         if unit.kind != "commit":
             continue
-        cached = store.get_code_slice(unit.id)
+        rf = repo_filters.get(unit.canonical_repo_id)
+        paths = rf[1] if rf else []
+        ext = rf[2] if rf else ()
+        s_hash = code_slice_input_hash(
+            canonical_repo_id=unit.canonical_repo_id,
+            canonical_sha=unit.canonical_sha,
+            paths=paths,
+            ext=ext,
+            max_file_bytes=config.max_file_bytes,
+            max_diff_chars=config.max_diff_chars,
+            max_func_chars=config.max_func_chars,
+        )
+        cached = store.get_code_slice(unit.id, expected_input_hash=s_hash)
         if cached is not None:
             slices[unit.id] = cached
             continue
         commit = store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
         if commit is not None:
-            missing_by_repo.setdefault(unit.canonical_repo_id, []).append((unit, commit))
+            missing_by_repo.setdefault(unit.canonical_repo_id, []).append((unit, commit, s_hash))
 
-    for repo_id, pairs in missing_by_repo.items():
-        rrow = repo_rows.get(repo_id)
-        if not rrow:
+    for repo_id, items in missing_by_repo.items():
+        rf = repo_filters.get(repo_id)
+        if rf is None:
             continue
-        repo_path = Path(str(rrow["local_path"]))
+        repo_path, paths, ext, _refs = rf
         if not repo_path.is_dir():
             continue
-        rcfg = repo_cfg_by_name.get(str(rrow["name"]))
-        paths = rcfg.paths if rcfg else []
 
         # Batch prefetch missing blobs once per partial-clone repo.
         if is_partial_repo(repo_path) is not None:
             needed_shas: list[str] = []
-            for _u, c in pairs:
+            for _u, c, _sh in items:
                 for f in c.files:
                     if f.old_sha and f.old_sha != _ZERO_SHA:
                         needed_shas.append(f.old_sha)
@@ -212,32 +286,44 @@ def materialize_code_slices(
                 except GitError:
                     pass
 
+        own_reader: BlobReader | None = None
+        active_reader = readers.get(repo_id) if readers is not None else None
         try:
-            with BlobReader(repo_path) as reader:
-                for unit, commit in pairs:
-                    try:
-                        files, blobs = fetch_commit_diff_and_blobs(
-                            repo_path,
-                            commit.sha,
-                            commit.parents,
-                            paths=paths,
-                            max_file_bytes=config.max_file_bytes,
-                            reader=reader,
-                            load_blobs=True,
-                        )
-                    except GitError:
-                        continue
-                    code_slice = build_code_slice(
-                        unit.id,
-                        files,
-                        blobs,
-                        max_diff_chars=config.max_diff_chars,
-                        max_func_chars=config.max_func_chars,
+            if active_reader is None:
+                own_reader = BlobReader(repo_path)
+                active_reader = own_reader
+            for unit, commit, s_hash in items:
+                try:
+                    files, blobs = fetch_commit_diff_and_blobs(
+                        repo_path,
+                        commit.sha,
+                        commit.parents,
+                        paths=paths,
+                        max_file_bytes=config.max_file_bytes,
+                        reader=active_reader,
+                        load_blobs=True,
                     )
-                    store.upsert_code_slice(code_slice)
-                    slices[unit.id] = code_slice
+                except GitError:
+                    continue
+                if ext:
+                    files = [f for f in files if f.display_path.endswith(ext)]
+                    keep = {f.display_path for f in files}
+                    blobs = {k: v for k, v in blobs.items() if k in keep}
+                code_slice = build_code_slice(
+                    unit.id,
+                    files,
+                    blobs,
+                    max_diff_chars=config.max_diff_chars,
+                    max_func_chars=config.max_func_chars,
+                    input_hash=s_hash,
+                )
+                store.upsert_code_slice(code_slice)
+                slices[unit.id] = code_slice
         except GitError:
             continue
+        finally:
+            if own_reader is not None:
+                own_reader.close()
 
     return slices
 
@@ -252,13 +338,15 @@ def run_verify(
     min_conf: int | None = None,
     on_progress: Callable[[RunSummary], None] | None = None,
 ) -> RunSummary:
-    """Materialize AST code slices and run Stage B LLM verification."""
+    """Materialize AST code slices and run Stage B LLM verification incrementally."""
     model = llm_client.config.model
     threshold = min_conf if min_conf is not None else config.min_conf
     rule_map = store.get_verdicts_map("rule")
     screen_map = store.get_verdicts_map("screen", model=model, status="ok")
+    done_keys = store.get_verdict_keys("verify", model=model, status="ok")
     units = store.list_units(repo_names=repo_names)
 
+    # First select ALL eligible candidates before applying --limit.
     candidates: list[ChangeUnit] = []
     for unit in units:
         rule_action = ((rule_map.get(unit.id) or {}).get("result") or {}).get("action")
@@ -272,49 +360,34 @@ def run_verify(
         ):
             candidates.append(unit)
 
-    if limit is not None:
-        candidates = candidates[:limit]
-
-    # Build deterministic repo context per repo for prefix caching.
-    repo_cfg_by_name = {r.name: r for r in config.repos}
-    repo_rows = {int(r["id"]): r for r in store.list_repos()}
+    repo_filters = resolve_repo_filters(config, store)
     repo_ctx_cache: dict[int, str] = {}
     prompt_hash_cache: dict[int, str] = {}
     for repo_id in {u.canonical_repo_id for u in candidates}:
-        rrow = repo_rows.get(repo_id)
-        if not rrow:
+        rf = repo_filters.get(repo_id)
+        if rf is None:
             repo_ctx_cache[repo_id] = ""
         else:
-            rcfg = repo_cfg_by_name.get(str(rrow["name"]))
-            paths = rcfg.paths if rcfg else []
+            repo_path, paths, _ext, refs = rf
             try:
-                repo_ctx_cache[repo_id] = build_repo_context(
-                    Path(str(rrow["local_path"])), paths=paths
-                )
+                ctx_ref = resolve_context_ref(repo_path, refs=refs)
+                repo_ctx_cache[repo_id] = build_repo_context(repo_path, paths=paths, ref=ctx_ref)
             except GitError:
                 repo_ctx_cache[repo_id] = ""
         prompt_hash_cache[repo_id] = verify_prompt_hash(repo_ctx_cache[repo_id])
 
-    # Filter out already verified units for the current model + prompt hash.
-    existing_verdicts = {
-        uid: v for uid, v in store.get_verdicts_map("verify", model=model, status="ok").items()
-    }
-    pending_units = [
-        u
-        for u in candidates
-        if not (
-            u.id in existing_verdicts
-            and existing_verdicts[u.id]["prompt_hash"] == prompt_hash_cache[u.canonical_repo_id]
-        )
-    ]
-
-    # Lazily extract diffs & tree-sitter function slices only for pending candidates.
-    slices = materialize_code_slices(config, store, pending_units)
-
+    # Walk candidates and only collect unverified ones (with refreshed CodeSlices) up to limit.
     todo: list[
-        tuple[ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str]
+        tuple[ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str, str]
     ] = []
-    for unit in pending_units:
+    for unit in candidates:
+        if limit is not None and len(todo) >= limit:
+            break
+        phash = prompt_hash_cache[unit.canonical_repo_id]
+        code_slice: CodeSlice | None = None
+        if unit.kind == "commit":
+            slices = materialize_code_slices(config, store, [unit])
+            code_slice = slices.get(unit.id)
         commit = (
             store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
             if unit.kind == "commit"
@@ -322,14 +395,21 @@ def run_verify(
         )
         evidences = store.get_evidences(unit.id)
         repo_ctx = repo_ctx_cache[unit.canonical_repo_id]
-        phash = prompt_hash_cache[unit.canonical_repo_id]
-        todo.append((unit, commit, evidences, slices.get(unit.id), repo_ctx, phash))
+        v_hash = verify_input_hash(unit, commit, evidences, code_slice, repo_ctx)
+        if (unit.id, phash, v_hash) in done_keys:
+            continue
+        todo.append((unit, commit, evidences, code_slice, repo_ctx, phash, v_hash))
 
     def worker(
-        item: tuple[ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str],
+        item: tuple[
+            ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str, str
+        ],
     ) -> TaskOutcome[VerifyVerdict]:
-        unit, commit, evidences, code_slice, repo_ctx, _phash = item
-        res = llm_client.chat_json(verify_messages(unit, commit, evidences, code_slice, repo_ctx))
+        unit, commit, evidences, code_slice, repo_ctx, _phash, _vh = item
+        res = llm_client.chat_json(
+            verify_messages(unit, commit, evidences, code_slice, repo_ctx),
+            validator=VerifyVerdict.model_validate,
+        )
         if res.error is not None or res.data is None:
             return TaskOutcome(
                 error=res.error or "empty response",
@@ -355,16 +435,19 @@ def run_verify(
         )
 
     def on_result(
-        item: tuple[ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str],
+        item: tuple[
+            ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str, str
+        ],
         outcome: TaskOutcome[VerifyVerdict],
     ) -> None:
-        unit, _c, _e, _s, _ctx, phash = item
+        unit, _c, _e, _s, _ctx, phash, v_hash = item
         if outcome.error is not None or outcome.value is None:
             store.upsert_verdict(
                 unit_id=unit.id,
                 stage="verify",
                 model=model,
                 prompt_hash=phash,
+                input_hash=v_hash,
                 status="error",
                 error=outcome.error or "unknown error",
                 prompt_tokens=outcome.prompt_tokens,
@@ -377,6 +460,7 @@ def run_verify(
                 stage="verify",
                 model=model,
                 prompt_hash=phash,
+                input_hash=v_hash,
                 status="ok",
                 result=outcome.value.model_dump(),
                 prompt_tokens=outcome.prompt_tokens,

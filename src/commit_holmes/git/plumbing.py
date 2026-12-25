@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
+from urllib.parse import urlsplit, urlunsplit
 
 from commit_holmes.models import FileChange
 
@@ -162,12 +163,38 @@ def is_kernel_monorepo(repo: Path) -> bool:
     return _KERNEL_MARKERS <= entries
 
 
+def sanitize_remote_url(url: str) -> str:
+    """Strip embedded credentials (userinfo) from HTTP(S)/FTP/SSH-URI remote URLs."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        # Preserve SCP-style SSH URLs such as git@github.com:org/repo.git
+        return raw
+    parts = urlsplit(raw)
+    if parts.username is None and parts.password is None:
+        return raw
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port is not None else ""
+    scheme = parts.scheme.lower()
+    if scheme == "ssh" and parts.username and parts.password is not None:
+        netloc = f"{parts.username}@{host}{port}"
+    elif scheme in ("http", "https", "ftp", "ftps"):
+        netloc = f"{host}{port}"
+    else:
+        netloc = f"{host}{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 def get_remote_url(repo: Path, remote: str = "origin") -> str:
-    """Return remote fetch URL, or empty string if absent."""
+    """Return sanitized remote fetch URL, or empty string if absent."""
     try:
-        return git(repo, "remote", "get-url", remote).decode("utf-8", errors="replace").strip()
+        raw = git(repo, "remote", "get-url", remote).decode("utf-8", errors="replace").strip()
     except GitError:
         return ""
+    return sanitize_remote_url(raw)
 
 
 def get_head_sha(repo: Path) -> str:
@@ -175,9 +202,71 @@ def get_head_sha(repo: Path) -> str:
     return git(repo, "rev-parse", "HEAD").decode("ascii", errors="replace").strip()
 
 
-def sync_repo(repo: Path) -> tuple[str, str]:
+def resolve_target_refs(
+    repo: Path,
+    *,
+    refs: Sequence[str] = (),
+    all_refs: bool = False,
+) -> list[str]:
+    """Resolve the git refs used by both ``sync`` and ``collect``."""
+    if all_refs:
+        return ["--all"]
+    if refs:
+        return list(refs)
+    for candidate in ("@{upstream}", "refs/remotes/origin/HEAD"):
+        try:
+            resolved = (
+                git(repo, "rev-parse", "--verify", "--symbolic-full-name", candidate)
+                .decode("utf-8", errors="replace")
+                .strip()
+            )
+            if resolved:
+                return [resolved]
+        except GitError:
+            continue
+    return ["HEAD"]
+
+
+def resolve_context_ref(repo: Path, *, refs: Sequence[str] = ()) -> str:
+    """Resolve a single ref for static repository context inspection."""
+    if refs:
+        return refs[0]
+    target = resolve_target_refs(repo)
+    return target[0] if target and target[0] != "--all" else "HEAD"
+
+
+def snapshot_refs_state(
+    repo: Path,
+    *,
+    refs: Sequence[str] = (),
+    all_refs: bool = False,
+) -> str:
+    """Return a deterministic SHA/digest representing the current state of target refs."""
+    if all_refs:
+        raw = git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+        lines = sorted(raw.decode("utf-8", errors="replace").splitlines())
+        return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    target = resolve_target_refs(repo, refs=refs, all_refs=False)
+    resolved: list[str] = []
+    for ref in target:
+        try:
+            sha = git(repo, "rev-parse", ref).decode("ascii", errors="replace").strip()
+            resolved.append(sha)
+        except GitError:
+            resolved.append("")
+    if len(resolved) == 1:
+        return resolved[0]
+    return hashlib.sha256("\n".join(resolved).encode("utf-8")).hexdigest()
+
+
+def sync_repo(
+    repo: Path,
+    *,
+    refs: Sequence[str] = (),
+    all_refs: bool = False,
+) -> tuple[str, str]:
     """Fetch updates for all remotes without touching working tree or index."""
-    old_head = get_head_sha(repo)
+    old_state = snapshot_refs_state(repo, refs=refs, all_refs=all_refs)
     # Preserve user proxy/SSH env while keeping terminal prompt off.
     env = {
         k: v
@@ -195,8 +284,8 @@ def sync_repo(repo: Path) -> tuple[str, str]:
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
         raise GitError(f"git fetch failed in {repo}: {stderr or f'exit {proc.returncode}'}")
-    new_head = get_head_sha(repo)
-    return old_head, new_head
+    new_state = snapshot_refs_state(repo, refs=refs, all_refs=all_refs)
+    return old_state, new_state
 
 
 def list_commits(
@@ -217,12 +306,7 @@ def list_commits(
         args += ["--since", since]
     if limit is not None:
         args += ["-n", str(limit)]
-    if all_refs:
-        args.append("--all")
-    elif refs:
-        args.extend(refs)
-    else:
-        args.append("HEAD")
+    args.extend(resolve_target_refs(repo, refs=refs, all_refs=all_refs))
     if paths:
         args.append("--")
         args.extend(paths)
@@ -388,7 +472,7 @@ def fetch_raw_files_batch(
             "--raw",
             "-z",
             "--root",
-            "--first-parent",
+            "--diff-merges=first-parent",
             "--format=%x1e%H%x1f",
             "--stdin",
         ]
@@ -427,7 +511,7 @@ def fetch_patch_ids_batch(
             "diff-tree",
             "-p",
             "--root",
-            "--first-parent",
+            "--diff-merges=first-parent",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",

@@ -10,8 +10,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from commit_holmes.analysis.dedup import DedupCluster
+from commit_holmes.analysis.dedup import DedupCluster, normalize_subject
 from commit_holmes.config import RepoConfig
+from commit_holmes.git.plumbing import sanitize_remote_url
 from commit_holmes.models import (
     ChangeUnit,
     CodeSlice,
@@ -54,12 +55,32 @@ class HolmesStore:
         with self._lock:
             self._conn.close()
 
+    # ------------------------------------------------------------------- meta
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?", (key,)
+            ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                (key, value),
+            )
+            self._conn.commit()
+
     # ------------------------------------------------------------------ repos
 
     def upsert_repo(self, cfg: RepoConfig) -> int:
         now = _utc_now()
         forge = cfg.resolved_forge()
         gh_repo = cfg.resolved_github_repo() or ""
+        safe_remote = sanitize_remote_url(cfg.remote_url)
+        cfg_dump = cfg.model_dump(mode="json")
+        cfg_dump["remote_url"] = safe_remote
         with self._lock:
             self._conn.execute(
                 """
@@ -84,11 +105,11 @@ class HolmesStore:
                 (
                     cfg.name,
                     str(cfg.path),
-                    cfg.remote_url,
+                    safe_remote,
                     forge,
                     gh_repo,
                     _json_dumps(cfg.paths),
-                    _json_dumps(cfg.model_dump(mode="json")),
+                    _json_dumps(cfg_dump),
                     now,
                 ),
             )
@@ -144,6 +165,7 @@ class HolmesStore:
                 c.author_email,
                 c.author_date,
                 c.subject,
+                normalize_subject(c.message or c.subject),
                 c.message,
                 _json_dumps([f.model_dump(exclude={"diff"}) for f in c.files]),
                 _json_dumps(c.trailers.model_dump()),
@@ -159,10 +181,10 @@ class HolmesStore:
                 """
                 INSERT OR IGNORE INTO commits(
                     repo_id, sha, parents_json, is_merge, author_name, author_email,
-                    author_date, subject, message, files_json, trailers_json,
+                    author_date, subject, norm_subject, message, files_json, trailers_json,
                     patch_id, blob_sig, change_id, collected_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -213,6 +235,214 @@ class HolmesStore:
             ).fetchone()
         return self._row_to_commit(row) if row else None
 
+    def count_commits_and_units(self) -> tuple[int, int]:
+        with self._lock:
+            tc = int(self._conn.execute("SELECT COUNT(*) FROM commits").fetchone()[0])
+            tu = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM change_units WHERE kind = 'commit'"
+                ).fetchone()[0]
+            )
+        return tc, tu
+
+    def has_unlinked_commits(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1
+                FROM commits c
+                LEFT JOIN change_unit_members m
+                  ON m.repo_id = c.repo_id AND m.sha = c.sha
+                WHERE m.unit_id IS NULL
+                LIMIT 1
+                """
+            ).fetchone()
+        return row is not None
+
+    def get_affected_commits_for_dedup(
+        self, seed_commits: Sequence[CommitRecord]
+    ) -> list[CommitRecord]:
+        """Expand seed + unlinked commits to full connected dedup components via indexes."""
+        with self._lock:
+            queue: list[tuple[int, str]] = [(c.repo_id, c.sha) for c in seed_commits]
+            unlinked = self._conn.execute(
+                """
+                SELECT c.repo_id, c.sha
+                FROM commits c
+                LEFT JOIN change_unit_members m
+                  ON m.repo_id = c.repo_id AND m.sha = c.sha
+                WHERE m.unit_id IS NULL
+                """
+            ).fetchall()
+            for r in unlinked:
+                queue.append((int(r["repo_id"]), str(r["sha"])))
+
+            seen: set[tuple[int, str]] = set()
+            seen_units: set[int] = set()
+            seen_patch: set[str] = set()
+            seen_cid: set[str] = set()
+            seen_blob: set[str] = set()
+            seen_subj: set[str] = set()
+            collected: dict[tuple[int, str], CommitRecord] = {}
+
+            while queue:
+                batch: list[tuple[int, str]] = []
+                for pair in queue:
+                    if pair not in seen:
+                        seen.add(pair)
+                        batch.append(pair)
+                queue = []
+                if not batch:
+                    break
+
+                for start in range(0, len(batch), 200):
+                    chunk = batch[start : start + 200]
+                    conds = " OR ".join("(c.repo_id = ? AND c.sha = ?)" for _ in chunk)
+                    params: list[Any] = []
+                    for rid, sha in chunk:
+                        params.extend((rid, sha))
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT c.*, r.name AS repo_name
+                        FROM commits c
+                        JOIN repos r ON r.id = c.repo_id
+                        WHERE {conds}
+                        """,
+                        params,
+                    ).fetchall()
+                    for row in rows:
+                        rec = self._row_to_commit(row)
+                        collected[(rec.repo_id, rec.sha)] = rec
+                        if rec.patch_id and rec.patch_id not in seen_patch:
+                            seen_patch.add(rec.patch_id)
+                            for m in self._conn.execute(
+                                "SELECT repo_id, sha FROM commits WHERE patch_id = ?",
+                                (rec.patch_id,),
+                            ).fetchall():
+                                p = (int(m["repo_id"]), str(m["sha"]))
+                                if p not in seen:
+                                    queue.append(p)
+                        if rec.change_id and rec.change_id not in seen_cid:
+                            seen_cid.add(rec.change_id)
+                            for m in self._conn.execute(
+                                "SELECT repo_id, sha FROM commits WHERE change_id = ?",
+                                (rec.change_id,),
+                            ).fetchall():
+                                p = (int(m["repo_id"]), str(m["sha"]))
+                                if p not in seen:
+                                    queue.append(p)
+                        if rec.blob_sig and rec.blob_sig not in seen_blob:
+                            seen_blob.add(rec.blob_sig)
+                            for m in self._conn.execute(
+                                "SELECT repo_id, sha FROM commits WHERE blob_sig = ?",
+                                (rec.blob_sig,),
+                            ).fetchall():
+                                p = (int(m["repo_id"]), str(m["sha"]))
+                                if p not in seen:
+                                    queue.append(p)
+                        ns = str(row["norm_subject"] or "")
+                        if len(ns) >= 12 and ns not in seen_subj:
+                            seen_subj.add(ns)
+                            for m in self._conn.execute(
+                                "SELECT repo_id, sha FROM commits WHERE norm_subject = ?",
+                                (ns,),
+                            ).fetchall():
+                                p = (int(m["repo_id"]), str(m["sha"]))
+                                if p not in seen:
+                                    queue.append(p)
+
+                    # Pull existing unit siblings so merges preserve all members.
+                    mrow = self._conn.execute(
+                        "SELECT DISTINCT unit_id FROM change_unit_members WHERE "
+                        + " OR ".join("(repo_id = ? AND sha = ?)" for _ in chunk),
+                        params,
+                    ).fetchall()
+                    for mr in mrow:
+                        uid = int(mr["unit_id"])
+                        if uid not in seen_units:
+                            seen_units.add(uid)
+                            for sib in self._conn.execute(
+                                "SELECT repo_id, sha FROM change_unit_members WHERE unit_id = ?",
+                                (uid,),
+                            ).fetchall():
+                                p = (int(sib["repo_id"]), str(sib["sha"]))
+                                if p not in seen:
+                                    queue.append(p)
+
+        return sorted(
+            collected.values(),
+            key=lambda c: (c.author_date, c.sha),
+            reverse=True,
+        )
+
+    def find_units_by_member_shas(
+        self,
+        shas: Sequence[str],
+        *,
+        repo_names: Sequence[str] | None = None,
+    ) -> dict[str, list[int]]:
+        """Reverse-map lowercase commit SHAs to matching commit change_unit IDs."""
+        unique = list(dict.fromkeys(s.lower() for s in shas if s))
+        if not unique:
+            return {}
+        out: dict[str, list[int]] = {}
+        repo_filter = ""
+        repo_params: list[Any] = []
+        if repo_names:
+            placeholders = ",".join("?" for _ in repo_names)
+            repo_filter = f" AND r.name IN ({placeholders})"
+            repo_params.extend(repo_names)
+
+        with self._lock:
+            for start in range(0, len(unique), 400):
+                chunk = unique[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT LOWER(m.sha) AS sha, m.unit_id
+                    FROM change_unit_members m
+                    JOIN change_units u ON u.id = m.unit_id
+                    JOIN repos r ON r.id = u.canonical_repo_id
+                    WHERE LOWER(m.sha) IN ({ph}){repo_filter}
+                    """,
+                    [*chunk, *repo_params],
+                ).fetchall()
+                for r in rows:
+                    s = str(r["sha"])
+                    uid = int(r["unit_id"])
+                    lst = out.setdefault(s, [])
+                    if uid not in lst:
+                        lst.append(uid)
+                crows = self._conn.execute(
+                    f"""
+                    SELECT LOWER(u.canonical_sha) AS sha, u.id AS unit_id
+                    FROM change_units u
+                    JOIN repos r ON r.id = u.canonical_repo_id
+                    WHERE u.kind = 'commit' AND LOWER(u.canonical_sha) IN ({ph}){repo_filter}
+                    """,
+                    [*chunk, *repo_params],
+                ).fetchall()
+                for r in crows:
+                    s = str(r["sha"])
+                    uid = int(r["unit_id"])
+                    lst = out.setdefault(s, [])
+                    if uid not in lst:
+                        lst.append(uid)
+        return out
+
+    def get_unit(self, unit_id: int) -> ChangeUnit | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT u.*, r.name AS canonical_repo
+                FROM change_units u
+                JOIN repos r ON r.id = u.canonical_repo_id
+                WHERE u.id = ?
+                """,
+                (unit_id,),
+            ).fetchone()
+        return self._row_to_unit(row) if row else None
+
     def get_unit_member_commits(self, unit_id: int) -> list[CommitRecord]:
         with self._lock:
             rows = self._conn.execute(
@@ -231,15 +461,20 @@ class HolmesStore:
     # ----------------------------------------------------------- change units
 
     def reconcile_change_units(self, clusters: Sequence[DedupCluster]) -> dict[str, int]:
-        """Upsert deduplicated clusters while preserving existing ``change_units.id``.
+        """Upsert deduplicated clusters atomically while merging overlapping units.
 
-        Existing evidences, code_slices, verdicts, and reviews remain attached to their
-        unit IDs across incremental ``collect`` runs.
+        - Never leaves empty/orphan ``change_units`` behind when a bridge commit merges
+          two previously separate clusters.
+        - Preserves reviews (marking conflicting verdicts ``unsure`` with both notes),
+          evidences, and seed flags on the surviving unit.
+        - Invalidates stale local enricher markers when membership changes and GitHub
+          marker when canonical SHA changes.
         """
         now = _utc_now()
         created = 0
         updated = 0
         merged_members = 0
+        merged_units = 0
         with self._lock:
             existing_by_member: dict[tuple[int, str], int] = {
                 (int(r["repo_id"]), str(r["sha"])): int(r["unit_id"])
@@ -249,21 +484,23 @@ class HolmesStore:
             }
             existing_by_key: dict[str, int] = {
                 str(r["dedup_key"]): int(r["id"])
-                for r in self._conn.execute("SELECT id, dedup_key FROM change_units").fetchall()
+                for r in self._conn.execute(
+                    "SELECT id, dedup_key FROM change_units WHERE kind = 'commit'"
+                ).fetchall()
             }
 
             for cluster in clusters:
-                unit_id: int | None = None
+                existing_ids: list[int] = []
                 for m in cluster.members:
                     found = existing_by_member.get((m.repo_id, m.sha))
-                    if found is not None:
-                        unit_id = found
-                        break
-                if unit_id is None:
-                    unit_id = existing_by_key.get(cluster.dedup_key)
+                    if found is not None and found not in existing_ids:
+                        existing_ids.append(found)
+                key_owner = existing_by_key.get(cluster.dedup_key)
+                if key_owner is not None and key_owner not in existing_ids:
+                    existing_ids.append(key_owner)
 
                 dup_count = max(0, len(cluster.members) - 1)
-                if unit_id is None:
+                if not existing_ids:
                     cur = self._conn.execute(
                         """
                         INSERT INTO change_units(
@@ -285,52 +522,11 @@ class HolmesStore:
                     unit_id = int(cur.lastrowid)
                     existing_by_key[cluster.dedup_key] = unit_id
                     created += 1
-                else:
-                    # Only update dedup_key if not colliding with another unit.
-                    owner = existing_by_key.get(cluster.dedup_key)
-                    new_key = cluster.dedup_key if (owner is None or owner == unit_id) else None
-                    if new_key is not None:
-                        self._conn.execute(
-                            """
-                            UPDATE change_units
-                            SET canonical_repo_id = ?, canonical_sha = ?, dedup_key = ?,
-                                duplicate_count = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                cluster.canonical.repo_id,
-                                cluster.canonical.sha,
-                                new_key,
-                                dup_count,
-                                now,
-                                unit_id,
-                            ),
+                    for m in cluster.members:
+                        is_canon = int(
+                            m.repo_id == cluster.canonical.repo_id
+                            and m.sha == cluster.canonical.sha
                         )
-                        existing_by_key[new_key] = unit_id
-                    else:
-                        self._conn.execute(
-                            """
-                            UPDATE change_units
-                            SET canonical_repo_id = ?, canonical_sha = ?,
-                                duplicate_count = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                cluster.canonical.repo_id,
-                                cluster.canonical.sha,
-                                dup_count,
-                                now,
-                                unit_id,
-                            ),
-                        )
-                    updated += 1
-
-                for m in cluster.members:
-                    is_canon = int(
-                        m.repo_id == cluster.canonical.repo_id and m.sha == cluster.canonical.sha
-                    )
-                    key = (m.repo_id, m.sha)
-                    if existing_by_member.get(key) != unit_id:
                         self._conn.execute(
                             """
                             INSERT INTO change_unit_members(unit_id, repo_id, sha, is_canonical)
@@ -341,20 +537,262 @@ class HolmesStore:
                             """,
                             (unit_id, m.repo_id, m.sha, is_canon),
                         )
-                        existing_by_member[key] = unit_id
+                        existing_by_member[(m.repo_id, m.sha)] = unit_id
                         merged_members += 1
+                    continue
+
+                # Pick surviving unit: prefer one with a non-unreviewed human review, then min id.
+                reviewed_ids: set[int] = set()
+                if len(existing_ids) > 1:
+                    ph = ",".join("?" for _ in existing_ids)
+                    rrows = self._conn.execute(
+                        f"SELECT unit_id FROM reviews "
+                        f"WHERE unit_id IN ({ph}) AND verdict != 'unreviewed'",
+                        existing_ids,
+                    ).fetchall()
+                    reviewed_ids = {int(r["unit_id"]) for r in rrows}
+
+                survivor_id = min(
+                    existing_ids,
+                    key=lambda uid: (0 if uid in reviewed_ids else 1, uid),
+                )
+                absorbed_ids = [uid for uid in sorted(existing_ids) if uid != survivor_id]
+
+                surv_row = self._conn.execute(
+                    "SELECT canonical_repo_id, canonical_sha, dedup_key, is_seed, "
+                    "seed_reason, duplicate_count FROM change_units WHERE id = ?",
+                    (survivor_id,),
+                ).fetchone()
+                assert surv_row is not None
+                prev_canon_repo_id = int(surv_row["canonical_repo_id"])
+                prev_canon_sha = str(surv_row["canonical_sha"])
+                prev_dedup_key = str(surv_row["dedup_key"])
+                prev_is_seed = int(surv_row["is_seed"])
+                prev_dup_count = int(surv_row["duplicate_count"])
+                seed_reasons = [r for r in str(surv_row["seed_reason"] or "").split("; ") if r]
+                is_seed = bool(prev_is_seed)
+
+                # Merge data from all absorbed units into survivor, then delete absorbed units.
+                if absorbed_ids:
+                    for old_id in absorbed_ids:
+                        old_urow = self._conn.execute(
+                            "SELECT dedup_key, is_seed, seed_reason FROM change_units WHERE id = ?",
+                            (old_id,),
+                        ).fetchone()
+                        if old_urow is not None:
+                            if int(old_urow["is_seed"]):
+                                is_seed = True
+                            for reason in str(old_urow["seed_reason"] or "").split("; "):
+                                if reason and reason not in seed_reasons:
+                                    seed_reasons.append(reason)
+                            old_key = str(old_urow["dedup_key"])
+                            if existing_by_key.get(old_key) == old_id:
+                                existing_by_key.pop(old_key, None)
+
+                        # Merge evidences.
+                        self._conn.execute(
+                            """
+                            INSERT INTO evidences(
+                                unit_id, source, external_id, title, body,
+                                labels_json, url, meta_json, fetched_at
+                            )
+                            SELECT
+                                ?, source, external_id, title, body,
+                                labels_json, url, meta_json, fetched_at
+                            FROM evidences
+                            WHERE unit_id = ?
+                            ON CONFLICT(unit_id, source, external_id) DO UPDATE SET
+                                title = CASE WHEN excluded.title != '' THEN excluded.title
+                                             ELSE evidences.title END,
+                                body = CASE WHEN excluded.body != '' THEN excluded.body
+                                            ELSE evidences.body END,
+                                url = CASE WHEN excluded.url != '' THEN excluded.url
+                                           ELSE evidences.url END,
+                                labels_json = CASE
+                                    WHEN excluded.labels_json != '[]' THEN excluded.labels_json
+                                    ELSE evidences.labels_json END
+                            """,
+                            (survivor_id, old_id),
+                        )
+
+                        # Merge review (handling conflicts explicitly).
+                        old_rev = self._conn.execute(
+                            "SELECT verdict, tags_json, note, updated_at "
+                            "FROM reviews WHERE unit_id = ?",
+                            (old_id,),
+                        ).fetchone()
+                        if old_rev is not None:
+                            surv_rev = self._conn.execute(
+                                "SELECT verdict, tags_json, note, updated_at "
+                                "FROM reviews WHERE unit_id = ?",
+                                (survivor_id,),
+                            ).fetchone()
+                            old_v = str(old_rev["verdict"])
+                            old_tags = json.loads(old_rev["tags_json"])
+                            old_note = str(old_rev["note"] or "").strip()
+                            if surv_rev is None:
+                                self._conn.execute(
+                                    "INSERT INTO reviews(unit_id, verdict, tags_json, note, "
+                                    "updated_at) VALUES (?, ?, ?, ?, ?)",
+                                    (
+                                        survivor_id,
+                                        old_v,
+                                        _json_dumps(old_tags),
+                                        old_note,
+                                        str(old_rev["updated_at"]),
+                                    ),
+                                )
+                            else:
+                                surv_v = str(surv_rev["verdict"])
+                                surv_tags = json.loads(surv_rev["tags_json"])
+                                surv_note = str(surv_rev["note"] or "").strip()
+                                merged_tags = sorted(
+                                    {str(t) for t in (*surv_tags, *old_tags) if str(t).strip()}
+                                )
+                                if surv_v == "unreviewed" and old_v != "unreviewed":
+                                    new_v = old_v
+                                    new_note = old_note or surv_note
+                                elif old_v == "unreviewed" or surv_v == old_v:
+                                    new_v = surv_v
+                                    notes = [n for n in (surv_note, old_note) if n]
+                                    new_note = "\n".join(dict.fromkeys(notes))
+                                else:
+                                    new_v = "unsure"
+                                    conflict_hdr = (
+                                        f"[merge conflict: {surv_v} (unit {survivor_id}) "
+                                        f"vs {old_v} (unit {old_id})]"
+                                    )
+                                    parts = [conflict_hdr]
+                                    if surv_note:
+                                        parts.append(surv_note)
+                                    if old_note and old_note != surv_note:
+                                        parts.append(old_note)
+                                    new_note = "\n".join(parts)
+                                self._conn.execute(
+                                    "UPDATE reviews SET verdict = ?, tags_json = ?, note = ?, "
+                                    "updated_at = ? WHERE unit_id = ?",
+                                    (new_v, _json_dumps(merged_tags), new_note, now, survivor_id),
+                                )
+
+                        # Re-point existing members from old unit to survivor.
+                        old_members = self._conn.execute(
+                            "SELECT repo_id, sha FROM change_unit_members WHERE unit_id = ?",
+                            (old_id,),
+                        ).fetchall()
+                        self._conn.execute(
+                            "UPDATE change_unit_members SET unit_id = ? WHERE unit_id = ?",
+                            (survivor_id, old_id),
+                        )
+                        for om in old_members:
+                            existing_by_member[(int(om["repo_id"]), str(om["sha"]))] = survivor_id
+
+                        # Delete absorbed unit (frees dedup_key and cascades stale artifacts).
+                        self._conn.execute("DELETE FROM change_units WHERE id = ?", (old_id,))
+                        merged_units += 1
+
+                # Recompute member count including any previously attached members.
+                member_changed = bool(absorbed_ids)
+                for m in cluster.members:
+                    is_canon = int(
+                        m.repo_id == cluster.canonical.repo_id and m.sha == cluster.canonical.sha
+                    )
+                    key = (m.repo_id, m.sha)
+                    if existing_by_member.get(key) != survivor_id:
+                        self._conn.execute(
+                            """
+                            INSERT INTO change_unit_members(unit_id, repo_id, sha, is_canonical)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(repo_id, sha) DO UPDATE SET
+                                unit_id = excluded.unit_id,
+                                is_canonical = excluded.is_canonical
+                            """,
+                            (survivor_id, m.repo_id, m.sha, is_canon),
+                        )
+                        existing_by_member[key] = survivor_id
+                        merged_members += 1
+                        member_changed = True
                     else:
                         self._conn.execute(
                             """
                             UPDATE change_unit_members
                             SET is_canonical = ?
-                            WHERE repo_id = ? AND sha = ?
+                            WHERE repo_id = ? AND sha = ? AND is_canonical != ?
                             """,
-                            (is_canon, m.repo_id, m.sha),
+                            (is_canon, m.repo_id, m.sha, is_canon),
                         )
 
+                actual_dup_count = max(
+                    0,
+                    int(
+                        self._conn.execute(
+                            "SELECT COUNT(*) FROM change_unit_members WHERE unit_id = ?",
+                            (survivor_id,),
+                        ).fetchone()[0]
+                    )
+                    - 1,
+                )
+                canon_changed = (
+                    prev_canon_repo_id != cluster.canonical.repo_id
+                    or prev_canon_sha != cluster.canonical.sha
+                )
+                merged_seed_reason = "; ".join(seed_reasons)
+                owner = existing_by_key.get(cluster.dedup_key)
+                new_key = (
+                    cluster.dedup_key if (owner is None or owner == survivor_id) else prev_dedup_key
+                )
+                row_changed = (
+                    canon_changed
+                    or new_key != prev_dedup_key
+                    or int(is_seed) != prev_is_seed
+                    or actual_dup_count != prev_dup_count
+                    or bool(absorbed_ids)
+                )
+                if row_changed:
+                    self._conn.execute(
+                        """
+                        UPDATE change_units
+                        SET canonical_repo_id = ?, canonical_sha = ?, dedup_key = ?,
+                            is_seed = ?, seed_reason = ?, duplicate_count = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            cluster.canonical.repo_id,
+                            cluster.canonical.sha,
+                            new_key,
+                            int(is_seed),
+                            merged_seed_reason,
+                            actual_dup_count,
+                            now,
+                            survivor_id,
+                        ),
+                    )
+                    if (
+                        new_key != prev_dedup_key
+                        and existing_by_key.get(prev_dedup_key) == survivor_id
+                    ):
+                        existing_by_key.pop(prev_dedup_key, None)
+                    existing_by_key[new_key] = survivor_id
+                    updated += 1
+
+                if member_changed:
+                    self._conn.execute(
+                        "DELETE FROM enrich_markers "
+                        "WHERE unit_id = ? AND source IN ('trailers', 'vulns')",
+                        (survivor_id,),
+                    )
+                if canon_changed:
+                    self._conn.execute(
+                        "DELETE FROM enrich_markers WHERE unit_id = ? AND source = 'github'",
+                        (survivor_id,),
+                    )
+
             self._conn.commit()
-        return {"created": created, "updated": updated, "members_linked": merged_members}
+        return {
+            "created": created,
+            "updated": updated,
+            "members_linked": merged_members,
+            "merged_units": merged_units,
+        }
 
     def upsert_external_unit(
         self,
@@ -571,13 +1009,15 @@ class HolmesStore:
             self._conn.execute(
                 """
                 INSERT INTO code_slices(
-                    unit_id, core_diff, changed_functions_json, file_diffs_json, updated_at
+                    unit_id, core_diff, changed_functions_json, file_diffs_json,
+                    input_hash, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(unit_id) DO UPDATE SET
                     core_diff = excluded.core_diff,
                     changed_functions_json = excluded.changed_functions_json,
                     file_diffs_json = excluded.file_diffs_json,
+                    input_hash = excluded.input_hash,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -585,17 +1025,23 @@ class HolmesStore:
                     code_slice.core_diff,
                     _json_dumps([f.model_dump() for f in code_slice.changed_functions]),
                     _json_dumps(code_slice.file_diffs),
+                    code_slice.input_hash,
                     now,
                 ),
             )
             self._conn.commit()
 
-    def get_code_slice(self, unit_id: int) -> CodeSlice | None:
+    def get_code_slice(
+        self, unit_id: int, *, expected_input_hash: str | None = None
+    ) -> CodeSlice | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM code_slices WHERE unit_id = ?", (unit_id,)
             ).fetchone()
         if row is None:
+            return None
+        stored_hash = str(row["input_hash"] or "")
+        if expected_input_hash is not None and stored_hash != expected_input_hash:
             return None
         return CodeSlice(
             unit_id=int(row["unit_id"]),
@@ -604,6 +1050,7 @@ class HolmesStore:
                 FunctionSlice.model_validate(x) for x in json.loads(row["changed_functions_json"])
             ],
             file_diffs=json.loads(row["file_diffs_json"]),
+            input_hash=stored_hash,
         )
 
     # --------------------------------------------------------------- verdicts
@@ -616,6 +1063,7 @@ class HolmesStore:
         model: str,
         prompt_hash: str,
         status: str,
+        input_hash: str = "",
         result: dict[str, Any] | None = None,
         error: str = "",
         prompt_tokens: int = 0,
@@ -627,11 +1075,11 @@ class HolmesStore:
             self._conn.execute(
                 """
                 INSERT INTO verdicts(
-                    unit_id, stage, model, prompt_hash, status, result_json, error,
+                    unit_id, stage, model, prompt_hash, input_hash, status, result_json, error,
                     prompt_tokens, completion_tokens, cached_tokens, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unit_id, stage, model, prompt_hash) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(unit_id, stage, model, prompt_hash, input_hash) DO UPDATE SET
                     status = excluded.status,
                     result_json = excluded.result_json,
                     error = excluded.error,
@@ -645,6 +1093,7 @@ class HolmesStore:
                     stage,
                     model,
                     prompt_hash,
+                    input_hash,
                     status,
                     _json_dumps(result or {}),
                     error,
@@ -656,12 +1105,57 @@ class HolmesStore:
             )
             self._conn.commit()
 
+    def upsert_verdicts_batch(self, verdicts: Sequence[dict[str, Any]]) -> int:
+        """Batch-upsert multiple verdict rows inside a single transaction."""
+        if not verdicts:
+            return 0
+        now = _utc_now()
+        rows = [
+            (
+                int(v["unit_id"]),
+                str(v["stage"]),
+                str(v["model"]),
+                str(v["prompt_hash"]),
+                str(v.get("input_hash", "")),
+                str(v["status"]),
+                _json_dumps(v.get("result") or {}),
+                str(v.get("error", "")),
+                int(v.get("prompt_tokens", 0)),
+                int(v.get("completion_tokens", 0)),
+                int(v.get("cached_tokens", 0)),
+                now,
+            )
+            for v in verdicts
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO verdicts(
+                    unit_id, stage, model, prompt_hash, input_hash, status, result_json, error,
+                    prompt_tokens, completion_tokens, cached_tokens, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(unit_id, stage, model, prompt_hash, input_hash) DO UPDATE SET
+                    status = excluded.status,
+                    result_json = excluded.result_json,
+                    error = excluded.error,
+                    prompt_tokens = excluded.prompt_tokens,
+                    completion_tokens = excluded.completion_tokens,
+                    cached_tokens = excluded.cached_tokens,
+                    created_at = excluded.created_at
+                """,
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
     def get_verdicts_map(
         self,
         stage: str,
         *,
         model: str | None = None,
         prompt_hash: str | None = None,
+        input_hash: str | None = None,
         status: str | None = "ok",
     ) -> dict[int, dict[str, Any]]:
         clauses = ["stage = ?"]
@@ -672,6 +1166,9 @@ class HolmesStore:
         if prompt_hash is not None:
             clauses.append("prompt_hash = ?")
             params.append(prompt_hash)
+        if input_hash is not None:
+            clauses.append("input_hash = ?")
+            params.append(input_hash)
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
@@ -688,12 +1185,27 @@ class HolmesStore:
                 "stage": str(r["stage"]),
                 "model": str(r["model"]),
                 "prompt_hash": str(r["prompt_hash"]),
+                "input_hash": str(r["input_hash"] or ""),
                 "status": str(r["status"]),
                 "result": json.loads(r["result_json"]),
                 "error": str(r["error"]),
                 "created_at": str(r["created_at"]),
             }
         return out
+
+    def get_verdict_keys(
+        self, stage: str, *, model: str, status: str = "ok"
+    ) -> set[tuple[int, str, str]]:
+        """Return set of ``(unit_id, prompt_hash, input_hash)`` for existing verdicts."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT unit_id, prompt_hash, input_hash FROM verdicts "
+                "WHERE stage = ? AND model = ? AND status = ?",
+                (stage, model, status),
+            ).fetchall()
+        return {
+            (int(r["unit_id"]), str(r["prompt_hash"]), str(r["input_hash"] or "")) for r in rows
+        }
 
     def get_unit_verdicts(self, unit_id: int) -> list[dict[str, Any]]:
         with self._lock:
@@ -706,6 +1218,7 @@ class HolmesStore:
                 "stage": str(r["stage"]),
                 "model": str(r["model"]),
                 "prompt_hash": str(r["prompt_hash"]),
+                "input_hash": str(r["input_hash"] or ""),
                 "status": str(r["status"]),
                 "result": json.loads(r["result_json"]),
                 "error": str(r["error"]),
@@ -839,8 +1352,12 @@ class HolmesStore:
         review = self.get_review(unit_id)
 
         latest_by_stage: dict[str, dict[str, Any]] = {}
+        latest_errors: dict[str, dict[str, Any]] = {}
         for v in verdicts:
-            latest_by_stage.setdefault(v["stage"], v)
+            if v["status"] == "ok":
+                latest_by_stage.setdefault(v["stage"], v)
+            else:
+                latest_errors.setdefault(v["stage"], v)
 
         return {
             "unit": unit.model_dump(),
@@ -849,6 +1366,7 @@ class HolmesStore:
             "evidences": [e.model_dump() for e in evidences],
             "code_slice": code_slice.model_dump() if code_slice else None,
             "verdicts": latest_by_stage,
+            "latest_errors": latest_errors,
             "verdict_history": verdicts,
             "review": review.model_dump(),
         }
@@ -866,111 +1384,171 @@ class HolmesStore:
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Paginated summary query for the web viewer and CLI."""
-        units = self.list_units(repo_names=[repo] if repo else None)
-        rule_map = self.get_verdicts_map("rule")
-        screen_map = self.get_verdicts_map("screen")
-        verify_map = self.get_verdicts_map("verify")
+        """SQL-paginated summary query for the web viewer and CLI."""
+        ctes = """
+        WITH latest_rule AS (
+            SELECT unit_id, result_json
+            FROM (
+                SELECT unit_id, result_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY unit_id ORDER BY created_at DESC, id DESC
+                       ) AS rn
+                FROM verdicts WHERE stage = 'rule' AND status = 'ok'
+            ) WHERE rn = 1
+        ),
+        latest_screen AS (
+            SELECT unit_id, result_json
+            FROM (
+                SELECT unit_id, result_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY unit_id ORDER BY created_at DESC, id DESC
+                       ) AS rn
+                FROM verdicts WHERE stage = 'screen' AND status = 'ok'
+            ) WHERE rn = 1
+        ),
+        latest_verify AS (
+            SELECT unit_id, result_json
+            FROM (
+                SELECT unit_id, result_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY unit_id ORDER BY created_at DESC, id DESC
+                       ) AS rn
+                FROM verdicts WHERE stage = 'verify' AND status = 'ok'
+            ) WHERE rn = 1
+        ),
+        first_ev AS (
+            SELECT unit_id, title, meta_json
+            FROM (
+                SELECT unit_id, title, meta_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY unit_id ORDER BY source ASC, external_id ASC
+                       ) AS rn
+                FROM evidences
+            ) WHERE rn = 1
+        )
+        """
+        from_joins = """
+        FROM change_units u
+        JOIN repos r ON r.id = u.canonical_repo_id
+        LEFT JOIN commits c ON c.repo_id = u.canonical_repo_id AND c.sha = u.canonical_sha
+        LEFT JOIN reviews rev ON rev.unit_id = u.id
+        LEFT JOIN latest_rule lr ON lr.unit_id = u.id
+        LEFT JOIN latest_screen ls ON ls.unit_id = u.id
+        LEFT JOIN latest_verify lv ON lv.unit_id = u.id
+        LEFT JOIN first_ev fe ON fe.unit_id = u.id
+        """
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo:
+            clauses.append("r.name = ?")
+            params.append(repo)
+        if seed_only:
+            clauses.append("u.is_seed = 1")
+        if source:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM evidences ev WHERE ev.unit_id = u.id AND ev.source = ?)"
+            )
+            params.append(source)
+        if layer:
+            clauses.append("json_extract(lv.result_json, '$.layer') = ?")
+            params.append(layer)
+        if fix_kind:
+            clauses.append("json_extract(lv.result_json, '$.fix_kind') = ?")
+            params.append(fix_kind)
+        if review_verdict:
+            clauses.append("COALESCE(rev.verdict, 'unreviewed') = ?")
+            params.append(review_verdict)
+        q_clean = (query or "").strip()
+        if q_clean:
+            like = f"%{q_clean}%"
+            clauses.append(
+                "(u.canonical_sha LIKE ? OR r.name LIKE ? OR "
+                "COALESCE(c.subject, fe.title, '') LIKE ? OR "
+                "u.seed_reason LIKE ? OR COALESCE(rev.tags_json, '[]') LIKE ?)"
+            )
+            params.extend((like, like, like, like, like))
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        select_cols = """
+        SELECT
+            u.id,
+            u.kind,
+            r.name AS repo,
+            u.canonical_sha AS sha,
+            u.is_seed,
+            u.seed_reason,
+            u.duplicate_count,
+            COALESCE(c.subject, fe.title, '') AS subject,
+            COALESCE(
+                c.author_date,
+                json_extract(fe.meta_json, '$.merged_at'),
+                json_extract(fe.meta_json, '$.published_at'),
+                ''
+            ) AS author_date,
+            COALESCE(json_extract(lr.result_json, '$.action'), '') AS rule_action,
+            json_extract(ls.result_json, '$.is_relevant') AS is_relevant,
+            json_extract(ls.result_json, '$.confidence') AS confidence,
+            json_extract(lv.result_json, '$.is_vuln_fix') AS is_vuln_fix,
+            COALESCE(json_extract(lv.result_json, '$.fix_kind'), '') AS fix_kind,
+            COALESCE(json_extract(lv.result_json, '$.layer'), '') AS layer,
+            COALESCE(rev.verdict, 'unreviewed') AS review_verdict,
+            COALESCE(rev.tags_json, '[]') AS tags_json
+        """
 
         with self._lock:
-            ev_sources_map: dict[int, set[str]] = {}
-            for r in self._conn.execute(
-                "SELECT DISTINCT unit_id, source FROM evidences"
-            ).fetchall():
-                ev_sources_map.setdefault(int(r["unit_id"]), set()).add(str(r["source"]))
-            review_map: dict[int, dict[str, Any]] = {
-                int(r["unit_id"]): {
-                    "verdict": str(r["verdict"]),
-                    "tags": json.loads(r["tags_json"]),
-                    "note": str(r["note"]),
-                }
-                for r in self._conn.execute("SELECT * FROM reviews").fetchall()
-            }
-            commit_meta_map: dict[tuple[int, str], dict[str, str]] = {
-                (int(r["repo_id"]), str(r["sha"])): {
-                    "subject": str(r["subject"]),
-                    "author_date": str(r["author_date"]),
-                    "author_name": str(r["author_name"]),
-                }
-                for r in self._conn.execute(
-                    "SELECT repo_id, sha, subject, author_date, author_name FROM commits"
-                ).fetchall()
-            }
+            total = int(
+                self._conn.execute(
+                    f"{ctes} SELECT COUNT(*) {from_joins} {where_sql}",
+                    params,
+                ).fetchone()[0]
+            )
+            rows = self._conn.execute(
+                f"{ctes} {select_cols} {from_joins} {where_sql} "
+                "ORDER BY author_date DESC, u.id DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            page_ids = [int(r["id"]) for r in rows]
+            ev_sources_map: dict[int, list[str]] = {}
+            if page_ids:
+                ph = ",".join("?" for _ in page_ids)
+                for er in self._conn.execute(
+                    f"SELECT DISTINCT unit_id, source FROM evidences "
+                    f"WHERE unit_id IN ({ph}) ORDER BY source",
+                    page_ids,
+                ).fetchall():
+                    ev_sources_map.setdefault(int(er["unit_id"]), []).append(str(er["source"]))
 
-        q_lower = (query or "").strip().lower()
         items: list[dict[str, Any]] = []
-        for u in units:
-            if seed_only and not u.is_seed:
-                continue
-            sources = sorted(ev_sources_map.get(u.id, set()))
-            if source and source not in sources:
-                continue
-            verify_res = (verify_map.get(u.id) or {}).get("result") or {}
-            screen_res = (screen_map.get(u.id) or {}).get("result") or {}
-            rule_res = (rule_map.get(u.id) or {}).get("result") or {}
-            rev = review_map.get(u.id) or {"verdict": "unreviewed", "tags": [], "note": ""}
-
-            u_layer = str(verify_res.get("layer") or "")
-            u_fix_kind = str(verify_res.get("fix_kind") or "")
-            if layer and u_layer != layer:
-                continue
-            if fix_kind and u_fix_kind != fix_kind:
-                continue
-            if review_verdict and rev["verdict"] != review_verdict:
-                continue
-
-            cmeta = commit_meta_map.get((u.canonical_repo_id, u.canonical_sha)) or {}
-            subject = cmeta.get("subject", "")
-            author_date = cmeta.get("author_date", "")
-            if not subject and u.kind != "commit":
-                evs = self.get_evidences(u.id)
-                if evs:
-                    subject = evs[0].title
-                    author_date = str(
-                        evs[0].meta.get("merged_at") or evs[0].meta.get("published_at") or ""
-                    )
-
-            if q_lower:
-                haystack = " ".join(
-                    [
-                        u.canonical_sha,
-                        u.canonical_repo,
-                        subject,
-                        u.seed_reason,
-                        " ".join(rev["tags"]),
-                    ]
-                ).lower()
-                if q_lower not in haystack:
-                    continue
-
+        for r in rows:
+            uid = int(r["id"])
+            sha = str(r["sha"])
+            is_rel_raw = r["is_relevant"]
+            is_vuln_raw = r["is_vuln_fix"]
             items.append(
                 {
-                    "id": u.id,
-                    "kind": u.kind,
-                    "repo": u.canonical_repo,
-                    "sha": u.canonical_sha,
-                    "short_sha": u.canonical_sha[:12],
-                    "subject": subject,
-                    "author_date": author_date,
-                    "is_seed": u.is_seed,
-                    "seed_reason": u.seed_reason,
-                    "duplicate_count": u.duplicate_count,
-                    "sources": sources,
-                    "rule_action": str(rule_res.get("action") or ""),
-                    "is_relevant": screen_res.get("is_relevant"),
-                    "confidence": screen_res.get("confidence"),
-                    "is_vuln_fix": verify_res.get("is_vuln_fix"),
-                    "fix_kind": u_fix_kind,
-                    "layer": u_layer,
-                    "review_verdict": rev["verdict"],
-                    "tags": rev["tags"],
+                    "id": uid,
+                    "kind": str(r["kind"]),
+                    "repo": str(r["repo"]),
+                    "sha": sha,
+                    "short_sha": sha[:12],
+                    "subject": str(r["subject"] or ""),
+                    "author_date": str(r["author_date"] or ""),
+                    "is_seed": bool(r["is_seed"]),
+                    "seed_reason": str(r["seed_reason"] or ""),
+                    "duplicate_count": int(r["duplicate_count"]),
+                    "sources": ev_sources_map.get(uid, []),
+                    "rule_action": str(r["rule_action"] or ""),
+                    "is_relevant": None if is_rel_raw is None else bool(is_rel_raw),
+                    "confidence": None if r["confidence"] is None else int(r["confidence"]),
+                    "is_vuln_fix": None if is_vuln_raw is None else bool(is_vuln_raw),
+                    "fix_kind": str(r["fix_kind"] or ""),
+                    "layer": str(r["layer"] or ""),
+                    "review_verdict": str(r["review_verdict"] or "unreviewed"),
+                    "tags": json.loads(str(r["tags_json"] or "[]")),
                 }
             )
-
-        items.sort(key=lambda x: (x["author_date"], x["id"]), reverse=True)
-        total = len(items)
-        page = items[offset : offset + limit]
-        return {"total": total, "offset": offset, "limit": limit, "items": page}
+        return {"total": total, "offset": offset, "limit": limit, "items": items}
 
     def get_status_summary(self) -> dict[str, Any]:
         with self._lock:

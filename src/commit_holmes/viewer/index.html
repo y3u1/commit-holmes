@@ -69,11 +69,20 @@
     <button id="refresh">Refresh</button>
   </div>
   <main>
-    <div id="list" class="list"></div>
+    <div style="display:flex;flex-direction:column;border-right:1px solid var(--border);overflow:hidden;">
+      <div id="list" class="list" style="flex:1;border-right:none;"></div>
+      <div id="pager" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);">
+        <button id="prevPage" type="button">Prev</button>
+        <span id="pageInfo">0 / 0</span>
+        <button id="nextPage" type="button">Next</button>
+      </div>
+    </div>
     <div id="detail" class="detail"><p style="color:var(--muted)">Select a unit (j/k to navigate, 1/2/3 to label).</p></div>
   </main>
   <script>
     let items = [], currentIdx = -1, currentDossier = null, activeTab = 'evidences';
+    let selectSeq = 0, selectController = null, offset = 0, totalCount = 0;
+    const pageSize = 100;
     const el = id => document.getElementById(id);
     const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
@@ -93,11 +102,23 @@
       const p = new URLSearchParams();
       for (const k of ['q','repo','layer','fix_kind','verdict']) if (el(k).value) p.set(k, el(k).value);
       if (el('seed_only').checked) p.set('seed_only', '1');
-      p.set('limit', '200');
+      p.set('limit', String(pageSize));
+      p.set('offset', String(offset));
       const data = await (await fetch('/api/units?' + p)).json();
       items = data.items;
+      totalCount = data.total ?? items.length;
+      const start = totalCount === 0 ? 0 : offset + 1;
+      const end = Math.min(totalCount, offset + items.length);
+      if (el('pageInfo')) el('pageInfo').textContent = `${start}-${end} / ${totalCount}`;
+      if (el('prevPage')) el('prevPage').disabled = offset <= 0;
+      if (el('nextPage')) el('nextPage').disabled = offset + items.length >= totalCount;
       renderList();
-      if (items.length && currentIdx < 0) selectIdx(0);
+      if (items.length && (currentIdx < 0 || currentIdx >= items.length)) selectIdx(0);
+      else if (!items.length) {
+        currentIdx = -1;
+        currentDossier = null;
+        el('detail').innerHTML = '<p style="color:var(--muted)">No matching units.</p>';
+      }
     }
 
     function renderList() {
@@ -117,9 +138,33 @@
 
     async function selectIdx(idx) {
       if (idx < 0 || idx >= items.length) return;
+      const targetId = items[idx].id;
+      const seq = ++selectSeq;
+      if (selectController) {
+        try { selectController.abort(); } catch (_) {}
+      }
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      selectController = controller;
       currentIdx = idx;
+      currentDossier = null;
       renderList();
-      currentDossier = await (await fetch('/api/units/' + items[idx].id)).json();
+      el('detail').innerHTML = '<p style="color:var(--muted)">Loading…</p>';
+      let resp;
+      try {
+        resp = await fetch('/api/units/' + targetId, controller ? { signal: controller.signal } : undefined);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (seq === selectSeq) el('detail').innerHTML = '<p style="color:var(--bad)">Failed to load unit.</p>';
+        return;
+      }
+      if (!resp.ok) {
+        if (seq === selectSeq) el('detail').innerHTML = '<p style="color:var(--bad)">Failed to load unit.</p>';
+        return;
+      }
+      const dossier = await resp.json();
+      if (seq !== selectSeq) return;
+      if (items[currentIdx]?.id !== targetId) return;
+      currentDossier = dossier;
       renderDetail();
     }
 
@@ -186,20 +231,28 @@
     }
 
     async function saveReview(verdict) {
-      if (!currentDossier) return;
+      const dossier = currentDossier;
+      const targetUnitId = dossier?.unit?.id;
+      if (targetUnitId == null) return;
       const tags = el('tags').value.split(',').map(s => s.trim()).filter(Boolean);
       const note = el('note').value;
-      const res = await fetch('/api/units/' + currentDossier.unit.id + '/review', {
+      const res = await fetch('/api/units/' + targetUnitId + '/review', {
         method: 'PUT',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({verdict, tags, note}),
       });
       if (res.ok) {
-        currentDossier.review = await res.json();
-        items[currentIdx].review_verdict = verdict;
-        items[currentIdx].tags = tags;
-        renderList();
-        renderDetail();
+        const saved = await res.json();
+        const item = items.find(it => it.id === targetUnitId);
+        if (item) {
+          item.review_verdict = verdict;
+          item.tags = tags;
+          renderList();
+        }
+        if (currentDossier?.unit?.id === targetUnitId) {
+          currentDossier.review = saved;
+          renderDetail();
+        }
         loadStats();
       }
     }
@@ -214,8 +267,18 @@
       else if (e.key === 't' && el('tags')) { e.preventDefault(); el('tags').focus(); }
     });
 
-    for (const id of ['repo','layer','fix_kind','verdict','seed_only']) el(id).addEventListener('change', () => { currentIdx = -1; loadList(); });
-    el('q').addEventListener('keydown', e => { if (e.key === 'Enter') { currentIdx = -1; loadList(); } });
+    for (const id of ['repo','layer','fix_kind','verdict','seed_only']) {
+      el(id).addEventListener('change', () => { offset = 0; currentIdx = -1; loadList(); });
+    }
+    el('q').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { offset = 0; currentIdx = -1; loadList(); }
+    });
+    el('prevPage').addEventListener('click', () => {
+      if (offset > 0) { offset = Math.max(0, offset - pageSize); currentIdx = -1; loadList(); }
+    });
+    el('nextPage').addEventListener('click', () => {
+      if (offset + items.length < totalCount) { offset += pageSize; currentIdx = -1; loadList(); }
+    });
     el('refresh').addEventListener('click', () => { loadStats(); loadList(); });
     loadStats(); loadList();
   </script>

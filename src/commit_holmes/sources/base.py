@@ -22,6 +22,7 @@ class EnrichContext:
     http_client: httpx.Client
     github_token: str | None = None
     github_token_source: str = "none"
+    repo_names: frozenset[str] | None = None
 
 
 @dataclass

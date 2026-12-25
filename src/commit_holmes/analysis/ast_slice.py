@@ -151,35 +151,105 @@ def slice_changed_functions(
     *,
     max_func_chars: int = 6000,
 ) -> list[FunctionSlice]:
-    """Return AST-sliced before/after function bodies touched by ``diff``."""
+    """Return AST-sliced before/after function bodies touched by ``diff``.
+
+    Always parses both sides so pure additions/deletions inside an existing function
+    are paired as ``modified`` with both ``before_code`` and ``after_code``.
+    """
     if not diff or Path(file_path).suffix not in _C_EXTS:
         return []
     old_ranges, new_ranges = parse_hunk_ranges(diff)
     if not old_ranges and not new_ranges:
         return []
 
-    before_hits = (
-        {f.name: f for f in extract_c_functions(before) if _overlaps(f, old_ranges)}
-        if before and old_ranges
-        else {}
-    )
-    after_hits = (
-        {f.name: f for f in extract_c_functions(after) if _overlaps(f, new_ranges)}
-        if after and new_ranges
-        else {}
+    before_funcs = extract_c_functions(before)
+    after_funcs = extract_c_functions(after)
+
+    touched_before = [
+        i for i, fn in enumerate(before_funcs) if old_ranges and _overlaps(fn, old_ranges)
+    ]
+    touched_after = [
+        i for i, fn in enumerate(after_funcs) if new_ranges and _overlaps(fn, new_ranges)
+    ]
+
+    before_by_name: dict[str, list[int]] = {}
+    for i, fn in enumerate(before_funcs):
+        before_by_name.setdefault(fn.name, []).append(i)
+    after_by_name: dict[str, list[int]] = {}
+    for i, fn in enumerate(after_funcs):
+        after_by_name.setdefault(fn.name, []).append(i)
+
+    def _closest_match(
+        target_fn: ParsedFunction,
+        candidates_idx: Sequence[int],
+        all_funcs: Sequence[ParsedFunction],
+        used: set[int],
+    ) -> int | None:
+        avail = [idx for idx in candidates_idx if idx not in used]
+        if not avail:
+            return None
+        return min(avail, key=lambda idx: abs(all_funcs[idx].start_line - target_fn.start_line))
+
+    used_before: set[int] = set()
+    used_after: set[int] = set()
+    pairs: list[tuple[ParsedFunction | None, ParsedFunction | None]] = []
+
+    touched_after_set = set(touched_after)
+    # 1. Pair functions touched on both sides (prefer closest line distance).
+    for bi in touched_before:
+        bf = before_funcs[bi]
+        same_name_touched = [ai for ai in after_by_name.get(bf.name, ()) if ai in touched_after_set]
+        ai = _closest_match(bf, same_name_touched, after_funcs, used_after)
+        if ai is not None:
+            used_before.add(bi)
+            used_after.add(ai)
+            pairs.append((bf, after_funcs[ai]))
+
+    # 2. Remaining touched functions on after side (e.g. pure-add inside existing function).
+    for ai in touched_after:
+        if ai in used_after:
+            continue
+        af = after_funcs[ai]
+        bi = _closest_match(af, before_by_name.get(af.name, ()), before_funcs, used_before)
+        used_after.add(ai)
+        if bi is not None:
+            used_before.add(bi)
+            pairs.append((before_funcs[bi], af))
+        else:
+            pairs.append((None, af))
+
+    # 3. Remaining touched functions on before side (e.g. pure-delete inside existing function).
+    for bi in touched_before:
+        if bi in used_before:
+            continue
+        bf = before_funcs[bi]
+        ai = _closest_match(bf, after_by_name.get(bf.name, ()), after_funcs, used_after)
+        used_before.add(bi)
+        if ai is not None:
+            used_after.add(ai)
+            pairs.append((bf, after_funcs[ai]))
+        else:
+            pairs.append((bf, None))
+
+    pairs.sort(
+        key=lambda p: (
+            p[1].start_line if p[1] is not None else (p[0].start_line if p[0] is not None else 0),
+            p[1].name if p[1] is not None else (p[0].name if p[0] is not None else ""),
+        )
     )
 
-    names = list(dict.fromkeys([*before_hits.keys(), *after_hits.keys()]))
     slices: list[FunctionSlice] = []
-    for name in names:
-        bf = before_hits.get(name)
-        af = after_hits.get(name)
+    for bf, af in pairs:
         if bf is not None and af is not None:
             change_type = "modified"
+            name = af.name
         elif af is not None:
             change_type = "added"
+            name = af.name
         else:
+            assert bf is not None
             change_type = "deleted"
+            name = bf.name
         slices.append(
             FunctionSlice(
                 file_path=file_path,
@@ -213,6 +283,7 @@ def build_code_slice(
     max_diff_chars: int = 16_000,
     max_func_chars: int = 6_000,
     max_functions: int = 12,
+    input_hash: str = "",
 ) -> CodeSlice:
     """Build a compact CodeSlice (prioritized trimmed diff + changed C functions)."""
     ordered = sorted(files, key=_diff_priority)
@@ -262,4 +333,5 @@ def build_code_slice(
         core_diff="".join(parts),
         changed_functions=changed_functions,
         file_diffs=file_diffs,
+        input_hash=input_hash,
     )

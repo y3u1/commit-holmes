@@ -22,6 +22,10 @@ from commit_holmes.git.plumbing import (
     is_partial_repo,
     list_commits,
     prefetch_blobs,
+    resolve_context_ref,
+    resolve_target_refs,
+    sanitize_remote_url,
+    snapshot_refs_state,
     sync_repo,
 )
 from commit_holmes.git.trailers import parse_trailers
@@ -47,5 +51,9 @@ __all__ = [
     "list_commits",
     "parse_trailers",
     "prefetch_blobs",
+    "resolve_context_ref",
+    "resolve_target_refs",
+    "sanitize_remote_url",
+    "snapshot_refs_state",
     "sync_repo",
 ]

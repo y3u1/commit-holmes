@@ -86,12 +86,12 @@ def _make_handler(store: HolmesStore, config: HolmesConfig) -> type[BaseHTTPRequ
                 if dossier is None:
                     self._send_json(404, {"error": f"unit not found: {ident}"})
                     return
-                if dossier["code_slice"] is None and dossier["unit"]["kind"] == "commit":
-                    units = [u for u in store.list_units() if u.id == dossier["unit"]["id"]]
-                    if units:
-                        slices = materialize_code_slices(config, store, units)
-                        if units[0].id in slices:
-                            dossier["code_slice"] = slices[units[0].id].model_dump()
+                if dossier["unit"]["kind"] == "commit":
+                    unit = store.get_unit(int(dossier["unit"]["id"]))
+                    if unit is not None:
+                        slices = materialize_code_slices(config, store, [unit])
+                        if unit.id in slices:
+                            dossier["code_slice"] = slices[unit.id].model_dump()
                 self._send_json(200, dossier)
                 return
 

@@ -1,10 +1,12 @@
-"""SQLite schema definition and initialization (WAL mode)."""
+"""SQLite schema definition, initialization, and v1->v2 migration (WAL mode)."""
 
 from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = "1"
+from commit_holmes.analysis.dedup import normalize_subject
+
+SCHEMA_VERSION = "2"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -36,6 +38,7 @@ CREATE TABLE IF NOT EXISTS commits (
     author_email TEXT NOT NULL,
     author_date TEXT NOT NULL,
     subject TEXT NOT NULL,
+    norm_subject TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL,
     files_json TEXT NOT NULL,
     trailers_json TEXT NOT NULL,
@@ -77,6 +80,7 @@ CREATE TABLE IF NOT EXISTS change_unit_members (
 );
 
 CREATE INDEX IF NOT EXISTS idx_members_unit ON change_unit_members(unit_id);
+CREATE INDEX IF NOT EXISTS idx_members_sha ON change_unit_members(sha);
 
 CREATE TABLE IF NOT EXISTS evidences (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +112,7 @@ CREATE TABLE IF NOT EXISTS code_slices (
     core_diff TEXT NOT NULL,
     changed_functions_json TEXT NOT NULL,
     file_diffs_json TEXT NOT NULL,
+    input_hash TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 
@@ -117,6 +122,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
     stage TEXT NOT NULL,
     model TEXT NOT NULL,
     prompt_hash TEXT NOT NULL,
+    input_hash TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     result_json TEXT NOT NULL DEFAULT '{}',
     error TEXT NOT NULL DEFAULT '',
@@ -124,7 +130,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    UNIQUE(unit_id, stage, model, prompt_hash)
+    UNIQUE(unit_id, stage, model, prompt_hash, input_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_verdicts_lookup ON verdicts(stage, model, prompt_hash, status);
@@ -140,13 +146,83 @@ CREATE TABLE IF NOT EXISTS reviews (
 """
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r[1]) for r in rows}
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    commit_cols = _table_columns(conn, "commits")
+    if "norm_subject" not in commit_cols:
+        conn.execute("ALTER TABLE commits ADD COLUMN norm_subject TEXT NOT NULL DEFAULT ''")
+        rows = conn.execute("SELECT id, message, subject FROM commits").fetchall()
+        conn.executemany(
+            "UPDATE commits SET norm_subject = ? WHERE id = ?",
+            [(normalize_subject(str(r[1] or r[2] or "")), int(r[0])) for r in rows],
+        )
+
+    slice_cols = _table_columns(conn, "code_slices")
+    if "input_hash" not in slice_cols:
+        conn.execute("ALTER TABLE code_slices ADD COLUMN input_hash TEXT NOT NULL DEFAULT ''")
+
+    verdict_cols = _table_columns(conn, "verdicts")
+    if "input_hash" not in verdict_cols:
+        conn.execute(
+            """
+            CREATE TABLE verdicts_v2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                unit_id INTEGER NOT NULL REFERENCES change_units(id) ON DELETE CASCADE,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_hash TEXT NOT NULL,
+                input_hash TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                result_json TEXT NOT NULL DEFAULT '{}',
+                error TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(unit_id, stage, model, prompt_hash, input_hash)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO verdicts_v2(
+                id, unit_id, stage, model, prompt_hash, input_hash, status, result_json,
+                error, prompt_tokens, completion_tokens, cached_tokens, created_at
+            )
+            SELECT
+                id, unit_id, stage, model, prompt_hash, '', status, result_json,
+                error, prompt_tokens, completion_tokens, cached_tokens, created_at
+            FROM verdicts
+            """
+        )
+        conn.execute("DROP TABLE verdicts")
+        conn.execute("ALTER TABLE verdicts_v2 RENAME TO verdicts")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_commits_norm_subject ON commits(norm_subject)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_members_sha ON change_unit_members(sha)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_lookup "
+        "ON verdicts(stage, model, prompt_hash, status)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_verdicts_unit ON verdicts(unit_id, stage)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_input "
+        "ON verdicts(unit_id, stage, model, prompt_hash, input_hash, status)"
+    )
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Apply WAL pragmas and create tables/indexes idempotently."""
+    """Apply WAL pragmas, create tables/indexes idempotently, and run migrations."""
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(SCHEMA_SQL)
+    _migrate_v1_to_v2(conn)
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
         (SCHEMA_VERSION,),

@@ -31,6 +31,7 @@ def run_enrich(
         http_client=client,
         github_token=gh_token,
         github_token_source=gh_source,
+        repo_names=frozenset(repo_names) if repo_names else None,
     )
     results: list[EnrichStats] = []
     try:

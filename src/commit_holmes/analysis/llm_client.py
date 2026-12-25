@@ -132,7 +132,7 @@ class LLMClient:
             ),
             limits=httpx.Limits(
                 max_connections=max(16, config.workers * 2),
-                max_keepalive_connections=0,
+                max_keepalive_connections=max(8, config.workers),
             ),
         )
         self._client = openai.OpenAI(
@@ -148,10 +148,23 @@ class LLMClient:
         with contextlib.suppress(Exception):
             self._http_client.close()
 
-    def chat_json(self, messages: Sequence[dict[str, str]]) -> ChatResult:
+    def chat_json(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        validator: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> ChatResult:
         cached = self._read_cache(messages)
         if cached is not None:
-            return ChatResult(data=cached, error=None, attempts=0)
+            if validator is None:
+                return ChatResult(data=cached, error=None, attempts=0)
+            try:
+                validator(cached)
+            except Exception:
+                # Cached entry failed schema validation; bypass and re-query.
+                cached = None
+            else:
+                return ChatResult(data=cached, error=None, attempts=0)
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             try:
                 content, pt, ct, cached_t = self._request_with_usage(messages)
@@ -173,6 +186,19 @@ class LLMClient:
                     cached_tokens=cached_t,
                 )
             assert data is not None
+            if validator is not None:
+                try:
+                    validator(data)
+                except Exception as exc:
+                    return ChatResult(
+                        data=None,
+                        error=f"schema error: {exc}",
+                        attempts=attempt,
+                        raw=content,
+                        prompt_tokens=pt,
+                        completion_tokens=ct,
+                        cached_tokens=cached_t,
+                    )
             self._write_cache(messages, data)
             return ChatResult(
                 data=data,
