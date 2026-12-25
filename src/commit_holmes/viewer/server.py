@@ -90,8 +90,9 @@ def _make_handler(store: HolmesStore, config: HolmesConfig) -> type[BaseHTTPRequ
                     unit = store.get_unit(int(dossier["unit"]["id"]))
                     if unit is not None:
                         slices = materialize_code_slices(config, store, [unit])
-                        if unit.id in slices:
-                            dossier["code_slice"] = slices[unit.id].model_dump()
+                        dossier["code_slice"] = (
+                            slices[unit.id].model_dump() if unit.id in slices else None
+                        )
                 self._send_json(200, dossier)
                 return
 

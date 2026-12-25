@@ -22,12 +22,14 @@ from commit_holmes.git.plumbing import (
     is_kernel_monorepo,
     is_partial_repo,
     list_commits,
+    normalize_remote_identity,
     prefetch_blobs,
     resolve_context_ref,
     resolve_target_refs,
     sanitize_remote_url,
     snapshot_refs_state,
     sync_repo,
+    verify_repo_identity,
 )
 from commit_holmes.git.trailers import parse_trailers
 
@@ -51,6 +53,7 @@ __all__ = [
     "is_kernel_monorepo",
     "is_partial_repo",
     "list_commits",
+    "normalize_remote_identity",
     "parse_trailers",
     "prefetch_blobs",
     "resolve_context_ref",
@@ -58,4 +61,5 @@ __all__ = [
     "sanitize_remote_url",
     "snapshot_refs_state",
     "sync_repo",
+    "verify_repo_identity",
 ]

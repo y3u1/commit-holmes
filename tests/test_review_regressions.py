@@ -579,6 +579,7 @@ def test_p1_9_export_keeps_selected_ok_verdict_after_newer_error(tmp_path: Path)
         store.insert_commits([c])
         store.reconcile_change_units(cluster_commits([c]))
         uid = store.list_units()[0].id
+        store.mark_seed(uid, "test:p1_9")
         store.upsert_verdict(
             unit_id=uid,
             stage="verify",
@@ -702,7 +703,7 @@ def test_schema_v1_migration_and_sql_pagination(tmp_path: Path) -> None:
     conn.close()
 
     with HolmesStore(db) as store:
-        assert store.get_meta("schema_version") == "2"
+        assert store.get_meta("schema_version") == "3"
         rid = store.upsert_repo(RepoConfig(name="demo", path=tmp_path / "demo"))
         commits = [
             CommitRecord(

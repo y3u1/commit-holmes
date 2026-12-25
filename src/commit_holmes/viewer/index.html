@@ -99,6 +99,7 @@
     }
 
     async function loadList() {
+      const prevSelectedId = items[currentIdx]?.id ?? currentDossier?.unit?.id ?? null;
       const p = new URLSearchParams();
       for (const k of ['q','repo','layer','fix_kind','verdict']) if (el(k).value) p.set(k, el(k).value);
       if (el('seed_only').checked) p.set('seed_only', '1');
@@ -112,13 +113,27 @@
       if (el('pageInfo')) el('pageInfo').textContent = `${start}-${end} / ${totalCount}`;
       if (el('prevPage')) el('prevPage').disabled = offset <= 0;
       if (el('nextPage')) el('nextPage').disabled = offset + items.length >= totalCount;
-      renderList();
-      if (items.length && (currentIdx < 0 || currentIdx >= items.length)) selectIdx(0);
-      else if (!items.length) {
+      if (!items.length) {
         currentIdx = -1;
         currentDossier = null;
+        renderList();
         el('detail').innerHTML = '<p style="color:var(--muted)">No matching units.</p>';
+        return;
       }
+      if (prevSelectedId != null) {
+        const foundIdx = items.findIndex(it => it.id === prevSelectedId);
+        if (foundIdx >= 0) {
+          currentIdx = foundIdx;
+          renderList();
+          if (currentDossier?.unit?.id !== prevSelectedId) {
+            await selectIdx(foundIdx);
+          }
+          return;
+        }
+      }
+      currentIdx = -1;
+      renderList();
+      await selectIdx(0);
     }
 
     function renderList() {
@@ -231,9 +246,10 @@
     }
 
     async function saveReview(verdict) {
+      const selectedId = items[currentIdx]?.id;
       const dossier = currentDossier;
       const targetUnitId = dossier?.unit?.id;
-      if (targetUnitId == null) return;
+      if (targetUnitId == null || selectedId == null || targetUnitId !== selectedId) return;
       const tags = el('tags').value.split(',').map(s => s.trim()).filter(Boolean);
       const note = el('note').value;
       const res = await fetch('/api/units/' + targetUnitId + '/review', {

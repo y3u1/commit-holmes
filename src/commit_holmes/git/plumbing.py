@@ -164,7 +164,7 @@ def is_kernel_monorepo(repo: Path) -> bool:
 
 
 def sanitize_remote_url(url: str) -> str:
-    """Strip embedded credentials (userinfo) from HTTP(S)/FTP/SSH-URI remote URLs."""
+    """Strip embedded passwords/tokens while preserving necessary SSH usernames."""
     raw = (url or "").strip()
     if not raw:
         return ""
@@ -179,13 +179,91 @@ def sanitize_remote_url(url: str) -> str:
         host = f"[{host}]"
     port = f":{parts.port}" if parts.port is not None else ""
     scheme = parts.scheme.lower()
-    if scheme == "ssh" and parts.username and parts.password is not None:
+    if scheme == "ssh" and parts.username:
         netloc = f"{parts.username}@{host}{port}"
-    elif scheme in ("http", "https", "ftp", "ftps"):
-        netloc = f"{host}{port}"
     else:
         netloc = f"{host}{port}"
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+_GH_IDENT_RE = re.compile(
+    r"(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|git@)github\.com[:/]([^/\s]+)/([^/\s#?]+)",
+    re.IGNORECASE,
+)
+
+
+def normalize_remote_identity(url: str) -> str:
+    """Normalize a Git remote URL or local path for repository identity comparison."""
+    raw = sanitize_remote_url(url)
+    if not raw:
+        return ""
+    gh_match = _GH_IDENT_RE.search(raw)
+    if gh_match:
+        owner = gh_match.group(1).lower()
+        repo = gh_match.group(2).lower().removesuffix(".git")
+        return f"github.com/{owner}/{repo}"
+    if raw.startswith("file://"):
+        parsed = urlsplit(raw)
+        path_str = parsed.path
+        try:
+            return Path(path_str).resolve().as_posix().rstrip("/").removesuffix(".git")
+        except OSError:
+            return path_str.rstrip("/").removesuffix(".git")
+    if "://" not in raw and ":" not in raw.split("/")[0]:
+        try:
+            return Path(raw).resolve().as_posix().rstrip("/").removesuffix(".git")
+        except OSError:
+            return raw.rstrip("/").removesuffix(".git")
+    if "://" in raw:
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        port = f":{parts.port}" if parts.port is not None else ""
+        path_norm = parts.path.rstrip("/").removesuffix(".git")
+        return f"{host}{port}{path_norm}"
+    return raw.lower().rstrip("/").removesuffix(".git")
+
+
+def verify_repo_identity(repo: Path, expected_remote_url: str) -> str | None:
+    """Verify that an existing local Git directory matches ``expected_remote_url``.
+
+    Returns an error message string if mismatched, or ``None`` if valid/unconstrained.
+    """
+    expected = (expected_remote_url or "").strip()
+    if not expected:
+        return None
+    repo_resolved = Path(repo).resolve()
+    try:
+        top_raw = (
+            git(repo_resolved, "rev-parse", "--show-toplevel")
+            .decode("utf-8", errors="replace")
+            .strip()
+        )
+        if top_raw and Path(top_raw).resolve() != repo_resolved:
+            return f"path {repo_resolved} is inside another repository ({top_raw})"
+    except GitError:
+        # Bare or no-checkout repos don't have a worktree top-level.
+        pass
+
+    actual = get_remote_url(repo_resolved, "origin")
+    expected_id = normalize_remote_identity(expected)
+    if actual:
+        actual_id = normalize_remote_identity(actual)
+        if actual_id != expected_id:
+            actual_safe = sanitize_remote_url(actual)
+            exp_safe = sanitize_remote_url(expected)
+            return (
+                f"repository identity mismatch at {repo_resolved}: "
+                f"origin is {actual_safe} (expected {exp_safe})"
+            )
+        return None
+
+    local_id = normalize_remote_identity(str(repo_resolved))
+    if local_id != expected_id:
+        return (
+            f"existing repository at {repo_resolved} has no origin matching "
+            f"{sanitize_remote_url(expected)}"
+        )
+    return None
 
 
 def get_remote_url(repo: Path, remote: str = "origin") -> str:
@@ -264,6 +342,8 @@ def clone_repo(
     dest: Path,
     *,
     allow_partial: bool = True,
+    refs: Sequence[str] = (),
+    all_refs: bool = False,
 ) -> str:
     """Clone ``remote_url`` to ``dest`` (no-checkout blobless for remote partial clones)."""
     dest = Path(dest)
@@ -291,7 +371,7 @@ def clone_repo(
         detail = stderr or f"exit {proc.returncode}"
         raise GitError(f"git clone {sanitize_remote_url(remote_url)} failed: {detail}")
     try:
-        return snapshot_refs_state(dest)
+        return snapshot_refs_state(dest, refs=refs, all_refs=all_refs)
     except GitError:
         return get_head_sha(dest)
 

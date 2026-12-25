@@ -1,16 +1,21 @@
-"""Screening & verification pipeline (rules -> lazy AST slice -> LLM Stage A & B)."""
+"""Screening & verification pipeline (rules -> batched lazy AST slice -> LLM Stage A & B)."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
 from commit_holmes.analysis.ast_slice import build_code_slice
+from commit_holmes.analysis.current import (
+    evaluate_eligibility,
+    expected_slice_hash,
+    is_valid_verify_result,
+)
 from commit_holmes.analysis.fingerprints import (
-    code_slice_input_hash,
     rule_input_hash,
     screen_input_hash,
     verify_input_hash,
@@ -49,6 +54,7 @@ from commit_holmes.models import (
 from commit_holmes.store.repository import HolmesStore
 
 _ZERO_SHA = "0" * 40
+_VERIFY_BATCH_SIZE = 64
 
 
 def resolve_repo_filters(
@@ -138,25 +144,31 @@ def run_screen(
     limit: int | None = None,
     on_progress: Callable[[RunSummary], None] | None = None,
 ) -> RunSummary:
-    """Run Stage A LLM screening on units with rule action ``screen``."""
+    """Run Stage A LLM screening on units whose CURRENT rule action is ``screen``."""
     model = llm_client.config.model
     screen_sys = build_screen_system(config.prompt, domain=config.domain)
     phash = screen_prompt_hash(screen_sys)
-    rule_map = store.get_verdicts_map("rule")
     done_keys = store.get_verdict_keys("screen", model=model, status="ok")
     units = store.list_units(repo_names=repo_names)
 
     todo: list[tuple[ChangeUnit, CommitRecord | None, list[Evidence], str]] = []
     for unit in units:
-        rule_res = (rule_map.get(unit.id) or {}).get("result") or {}
-        if rule_res.get("action") != "screen":
-            continue
         commit = (
             store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
             if unit.kind == "commit"
             else None
         )
         evidences = store.get_evidences(unit.id)
+        r_hash = rule_input_hash(unit, commit, evidences, PROMPT_VERSION, filter_cfg=config.filter)
+        rule_row = store.get_verdicts_map(
+            "rule", model="rules", prompt_hash=PROMPT_VERSION, input_hash=r_hash, status="ok"
+        ).get(unit.id)
+        if rule_row is not None:
+            action = str((rule_row.get("result") or {}).get("action") or "screen")
+        else:
+            action = evaluate_rules(unit, commit, evidences, filter_cfg=config.filter).action
+        if action != "screen":
+            continue
         sc_hash = screen_input_hash(unit, commit, evidences)
         if (unit.id, phash, sc_hash) in done_keys:
             continue
@@ -239,7 +251,11 @@ def materialize_code_slices(
     *,
     readers: dict[int, BlobReader] | None = None,
 ) -> dict[int, CodeSlice]:
-    """Lazily extract and cache input-fingerprinted trimmed diff + tree-sitter C slices."""
+    """Lazily extract and cache input-fingerprinted trimmed diff + tree-sitter C slices.
+
+    Groups missing units by repository so partial clones prefetch blobs in one batch
+    and reuse a single ``BlobReader`` per repository.
+    """
     slices: dict[int, CodeSlice] = {}
     repo_filters = resolve_repo_filters(config, store)
 
@@ -250,16 +266,7 @@ def materialize_code_slices(
         rf = repo_filters.get(unit.canonical_repo_id)
         paths = rf[1] if rf else []
         ext = rf[2] if rf else ()
-        s_hash = code_slice_input_hash(
-            canonical_repo_id=unit.canonical_repo_id,
-            canonical_sha=unit.canonical_sha,
-            paths=paths,
-            ext=ext,
-            max_file_bytes=config.max_file_bytes,
-            max_diff_chars=config.max_diff_chars,
-            max_func_chars=config.max_func_chars,
-            exclude_paths=config.filter.exclude_paths,
-        )
+        s_hash = expected_slice_hash(config, unit, paths=paths, ext=ext)
         cached = store.get_code_slice(unit.id, expected_input_hash=s_hash)
         if cached is not None:
             slices[unit.id] = cached
@@ -344,38 +351,46 @@ def run_verify(
     min_conf: int | None = None,
     on_progress: Callable[[RunSummary], None] | None = None,
 ) -> RunSummary:
-    """Materialize AST code slices and run Stage B LLM verification incrementally."""
+    """Materialize AST code slices in batches and run Stage B LLM verification."""
     model = llm_client.config.model
     threshold = min_conf if min_conf is not None else config.min_conf
-    rule_map = store.get_verdicts_map("rule")
-    screen_map = store.get_verdicts_map("screen", model=model, status="ok")
-    done_keys = store.get_verdict_keys("verify", model=model, status="ok")
+    screen_sys = build_screen_system(config.prompt, domain=config.domain)
+    screen_phash = screen_prompt_hash(screen_sys)
+    allowed_layers = config.prompt.resolved_layers()
+    allowed_fix_kinds = config.prompt.resolved_fix_kinds()
+
     units = store.list_units(repo_names=repo_names)
 
-    # First select ALL eligible candidates before applying --limit.
-    candidates: list[ChangeUnit] = []
+    # Strict eligibility check: drop blocks, fast_track passes, screen requires CURRENT ok hit.
+    candidates: list[tuple[ChangeUnit, CommitRecord | None, list[Evidence]]] = []
     for unit in units:
-        rule_action = ((rule_map.get(unit.id) or {}).get("result") or {}).get("action")
-        if rule_action == "fast_track":
-            candidates.append(unit)
-            continue
-        screen_res = (screen_map.get(unit.id) or {}).get("result") or {}
-        if (
-            screen_res.get("is_relevant") is True
-            and int(screen_res.get("confidence", 0)) >= threshold
-        ):
-            candidates.append(unit)
+        commit = (
+            store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
+            if unit.kind == "commit"
+            else None
+        )
+        evidences = store.get_evidences(unit.id)
+        eligible, _rule_res, _screen_res = evaluate_eligibility(
+            config,
+            store,
+            unit,
+            commit,
+            evidences,
+            model=model,
+            screen_phash=screen_phash,
+            min_conf=threshold,
+        )
+        if eligible:
+            candidates.append((unit, commit, evidences))
 
     repo_filters = resolve_repo_filters(config, store)
     repo_cfg_by_name = {r.name: r for r in config.repos}
     repo_name_by_id = {int(r["id"]): str(r["name"]) for r in store.list_repos()}
-    allowed_layers = config.prompt.resolved_layers()
-    allowed_fix_kinds = config.prompt.resolved_fix_kinds()
 
     repo_ctx_cache: dict[int, str] = {}
     verify_sys_cache: dict[int, str] = {}
     prompt_hash_cache: dict[int, str] = {}
-    for repo_id in {u.canonical_repo_id for u in candidates}:
+    for repo_id in {u.canonical_repo_id for u, _c, _e in candidates}:
         rf = repo_filters.get(repo_id)
         if rf is None:
             repo_ctx_cache[repo_id] = ""
@@ -394,31 +409,52 @@ def run_verify(
             domain_hint=rcfg.domain_hint if rcfg else "",
         )
         verify_sys_cache[repo_id] = sys_text
-        prompt_hash_cache[repo_id] = verify_prompt_hash(system_text=sys_text)
+        prompt_hash_cache[repo_id] = verify_prompt_hash(
+            system_text=sys_text,
+            layers=allowed_layers,
+            fix_kinds=allowed_fix_kinds,
+        )
 
-    # Walk candidates and only collect unverified ones (with refreshed CodeSlices) up to limit.
+    existing_ok: dict[tuple[int, str, str], dict[str, Any]] = {}
+    for _uid, row in store.get_verdicts_map("verify", model=model, status="ok").items():
+        # Fetch full key map directly below to include all historical input_hashes.
+        _ = row
+    with store._lock:
+        vrows = store._conn.execute(
+            "SELECT unit_id, prompt_hash, input_hash, result_json FROM verdicts "
+            "WHERE stage = 'verify' AND model = ? AND status = 'ok'",
+            (model,),
+        ).fetchall()
+    for vr in vrows:
+        key = (int(vr["unit_id"]), str(vr["prompt_hash"]), str(vr["input_hash"] or ""))
+        existing_ok[key] = json.loads(str(vr["result_json"] or "{}"))
+
+    # Materialize code slices in batches (preserving partial-clone batch prefetch).
+    batch_size = (
+        max(16, min(_VERIFY_BATCH_SIZE, limit)) if limit is not None else _VERIFY_BATCH_SIZE
+    )
     todo: list[
         tuple[ChangeUnit, CommitRecord | None, list[Evidence], CodeSlice | None, str, str, str]
     ] = []
-    for unit in candidates:
+    for start in range(0, len(candidates), batch_size):
         if limit is not None and len(todo) >= limit:
             break
-        phash = prompt_hash_cache[unit.canonical_repo_id]
-        code_slice: CodeSlice | None = None
-        if unit.kind == "commit":
-            slices = materialize_code_slices(config, store, [unit])
+        batch = candidates[start : start + batch_size]
+        batch_units = [u for u, _c, _e in batch if u.kind == "commit"]
+        slices = materialize_code_slices(config, store, batch_units) if batch_units else {}
+        for unit, commit, evidences in batch:
+            if limit is not None and len(todo) >= limit:
+                break
+            phash = prompt_hash_cache[unit.canonical_repo_id]
             code_slice = slices.get(unit.id)
-        commit = (
-            store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
-            if unit.kind == "commit"
-            else None
-        )
-        evidences = store.get_evidences(unit.id)
-        repo_ctx = repo_ctx_cache[unit.canonical_repo_id]
-        v_hash = verify_input_hash(unit, commit, evidences, code_slice, repo_ctx)
-        if (unit.id, phash, v_hash) in done_keys:
-            continue
-        todo.append((unit, commit, evidences, code_slice, repo_ctx, phash, v_hash))
+            repo_ctx = repo_ctx_cache[unit.canonical_repo_id]
+            v_hash = verify_input_hash(unit, commit, evidences, code_slice, repo_ctx)
+            prev_res = existing_ok.get((unit.id, phash, v_hash))
+            if prev_res is not None and is_valid_verify_result(
+                prev_res, allowed_layers=allowed_layers, allowed_fix_kinds=allowed_fix_kinds
+            ):
+                continue
+            todo.append((unit, commit, evidences, code_slice, repo_ctx, phash, v_hash))
 
     def _validate_verify(data: dict) -> VerifyVerdict:
         return validate_verify_verdict(

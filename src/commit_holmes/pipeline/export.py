@@ -1,4 +1,4 @@
-"""Streaming dataset exporter (slim / standard / full + optional scoped lazy full source)."""
+"""Streaming dataset exporter enforcing current verdict & scoped CodeSlice consistency."""
 
 from __future__ import annotations
 
@@ -10,8 +10,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from commit_holmes.analysis.current import evaluate_eligibility, is_valid_verify_result
+from commit_holmes.analysis.prompts import build_screen_system, screen_prompt_hash
 from commit_holmes.config import HolmesConfig
 from commit_holmes.git.plumbing import BlobReader, GitError, fetch_commit_diff_and_blobs
+from commit_holmes.models import CodeSlice
 from commit_holmes.pipeline.screen import materialize_code_slices, resolve_repo_filters
 from commit_holmes.store.repository import HolmesStore
 
@@ -25,6 +28,7 @@ def _build_record(
     with_full_source: bool,
     repo_filters: dict[int, tuple[Path, list[str], tuple[str, ...], list[str]]],
     readers: dict[int, BlobReader],
+    validated_code_slice: CodeSlice | None,
     selected_verdicts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     dossier = store.get_unit_dossier(unit_id)
@@ -33,7 +37,6 @@ def _build_record(
     unit = dossier["unit"]
     commit = dossier["commit"]
     evidences = dossier["evidences"]
-    code_slice = dossier["code_slice"]
     review = dossier["review"]
 
     verdicts: dict[str, Any] = {stage: v["result"] for stage, v in dossier["verdicts"].items()}
@@ -80,9 +83,16 @@ def _build_record(
         if profile != "slim":
             record["message"] = commit["message"]
 
-    if profile in ("standard", "full") and code_slice is not None:
-        record["core_diff"] = code_slice["core_diff"]
-        record["changed_functions"] = code_slice["changed_functions"]
+    # NEVER fall back to an unvalidated/stale CodeSlice from dossier (CH-08).
+    if profile in ("standard", "full"):
+        if validated_code_slice is not None:
+            record["core_diff"] = validated_code_slice.core_diff
+            record["changed_functions"] = [
+                f.model_dump() for f in validated_code_slice.changed_functions
+            ]
+        else:
+            record["core_diff"] = ""
+            record["changed_functions"] = []
 
     if with_full_source and commit is not None:
         repo_id = int(unit["canonical_repo_id"])
@@ -139,20 +149,57 @@ def run_export(
     kind_set = set(fix_kinds) if fix_kinds else None
     repo_filters = resolve_repo_filters(config, store)
 
+    screen_phash = screen_prompt_hash(build_screen_system(config.prompt, domain=config.domain))
+    allowed_layers = config.prompt.resolved_layers()
+    allowed_fix_kinds = config.prompt.resolved_fix_kinds()
+
     selected: list[tuple[Any, dict[str, dict[str, Any]]]] = []
     for unit in units:
         if seeds_only and not unit.is_seed:
             continue
-        if since and unit.kind == "commit":
-            c = store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
-            if c and c.author_date and c.author_date < since:
+        commit = (
+            store.get_commit(unit.canonical_repo_id, unit.canonical_sha)
+            if unit.kind == "commit"
+            else None
+        )
+        if since and commit and commit.author_date and commit.author_date < since:
+            continue
+
+        picked_verdicts: dict[str, dict[str, Any]] = {}
+        if include_all:
+            r_row = rule_map.get(unit.id)
+            s_row = screen_map.get(unit.id)
+            v_row = verify_map.get(unit.id)
+            if r_row and r_row.get("result"):
+                picked_verdicts["rule"] = r_row["result"]
+            if s_row and s_row.get("result"):
+                picked_verdicts["screen"] = s_row["result"]
+            if v_row and v_row.get("result"):
+                picked_verdicts["verify"] = v_row["result"]
+            if min_conf is not None and s_row and s_row.get("result"):
+                if int(s_row["result"].get("confidence", 0)) < min_conf:
+                    continue
+        else:
+            evidences = store.get_evidences(unit.id)
+            eligible, rule_res, screen_res = evaluate_eligibility(
+                config,
+                store,
+                unit,
+                commit,
+                evidences,
+                model=config.llm.model,
+                screen_phash=screen_phash,
+                min_conf=min_conf,
+            )
+            if not eligible:
                 continue
-        v_row = verify_map.get(unit.id)
-        s_row = screen_map.get(unit.id)
-        r_row = rule_map.get(unit.id)
-        v = v_row.get("result") if v_row else None
-        if not include_all:
+            v_row = verify_map.get(unit.id)
+            v = v_row.get("result") if v_row else None
             if not v:
+                continue
+            if not is_valid_verify_result(
+                v, allowed_layers=allowed_layers, allowed_fix_kinds=allowed_fix_kinds
+            ):
                 continue
             if not (
                 v.get("is_code_change") and v.get("is_target_related") and v.get("is_vuln_fix")
@@ -164,17 +211,11 @@ def run_export(
                 continue
             if not include_rollups and v.get("is_rollup"):
                 continue
-        if min_conf is not None:
-            s = s_row.get("result") if s_row else None
-            if s and int(s.get("confidence", 0)) < min_conf:
-                continue
-        picked_verdicts: dict[str, dict[str, Any]] = {}
-        if r_row and r_row.get("result"):
-            picked_verdicts["rule"] = r_row["result"]
-        if s_row and s_row.get("result"):
-            picked_verdicts["screen"] = s_row["result"]
-        if v:
+            picked_verdicts["rule"] = rule_res
+            if screen_res is not None:
+                picked_verdicts["screen"] = screen_res
             picked_verdicts["verify"] = v
+
         selected.append((unit, picked_verdicts))
 
     output_path = Path(output_path)
@@ -193,6 +234,11 @@ def run_export(
                             readers[repo_id] = stack.enter_context(BlobReader(rf[0]))
                         except GitError:
                             continue
+
+            def _next_slice(unit: Any) -> CodeSlice | None:
+                if profile not in ("standard", "full") or unit.kind != "commit":
+                    return None
+                return materialize_code_slices(config, store, [unit], readers=readers).get(unit.id)
 
             if fmt == "csv":
                 fieldnames = [
@@ -213,8 +259,6 @@ def run_export(
                 writer = csv.DictWriter(handle, fieldnames=fieldnames)
                 writer.writeheader()
                 for unit, picked_verdicts in selected:
-                    if profile in ("standard", "full"):
-                        materialize_code_slices(config, store, [unit], readers=readers)
                     rec = _build_record(
                         config,
                         store,
@@ -223,6 +267,7 @@ def run_export(
                         with_full_source=with_full_source,
                         repo_filters=repo_filters,
                         readers=readers,
+                        validated_code_slice=_next_slice(unit),
                         selected_verdicts=picked_verdicts,
                     )
                     if rec is None:
@@ -248,8 +293,6 @@ def run_export(
             else:
                 handle = stack.enter_context(tmp.open("w", encoding="utf-8"))
                 for unit, picked_verdicts in selected:
-                    if profile in ("standard", "full"):
-                        materialize_code_slices(config, store, [unit], readers=readers)
                     rec = _build_record(
                         config,
                         store,
@@ -258,6 +301,7 @@ def run_export(
                         with_full_source=with_full_source,
                         repo_filters=repo_filters,
                         readers=readers,
+                        validated_code_slice=_next_slice(unit),
                         selected_verdicts=picked_verdicts,
                     )
                     if rec is None:

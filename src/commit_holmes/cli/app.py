@@ -21,9 +21,16 @@ from commit_holmes.config import (
     DEFAULT_CONFIG_NAME,
     HolmesConfig,
     load_config,
+    resolve_config_path,
     resolve_github_token,
 )
-from commit_holmes.git.plumbing import get_remote_url, is_kernel_monorepo, sanitize_remote_url
+from commit_holmes.git.plumbing import (
+    check_repo,
+    get_remote_url,
+    is_kernel_monorepo,
+    sanitize_remote_url,
+    verify_repo_identity,
+)
 from commit_holmes.pipeline.collect import run_collect
 from commit_holmes.pipeline.enrich import run_enrich
 from commit_holmes.pipeline.export import run_export
@@ -243,7 +250,7 @@ def add(
     ] = "",
 ) -> None:
     """Add a local repository or remote Git URL to ``holmes.toml``."""
-    cfg_file = config_path or Path(DEFAULT_CONFIG_NAME)
+    cfg_file = resolve_config_path(config_path)
     if not cfg_file.exists():
         init(config_path=cfg_file)
 
@@ -252,6 +259,17 @@ def add(
         remote_url = sanitize_remote_url(target)
         repo_name = name or _infer_repo_name(remote_url)
         repo_path = dest if dest is not None else Path(".holmes/repos") / repo_name
+        if repo_path.exists():
+            if check_repo(repo_path, allow_partial=True) is None:
+                id_err = verify_repo_identity(repo_path, remote_url)
+                if id_err is not None:
+                    err_console.print(f"[red]Identity mismatch:[/red] {id_err}")
+                    raise typer.Exit(2)
+            elif repo_path.is_dir() and any(repo_path.iterdir()):
+                err_console.print(
+                    f"[red]Destination exists and is not a matching Git repo:[/red] {repo_path}"
+                )
+                raise typer.Exit(2)
     else:
         local = Path(target).resolve()
         if not local.is_dir():
@@ -551,6 +569,10 @@ def run(
                     raise typer.Exit(130)
                 if s_sum.aborted or v_sum.aborted:
                     raise typer.Exit(1)
+                if (s_sum.total > 0 and s_sum.ok == 0 and s_sum.failed > 0) or (
+                    v_sum.total > 0 and v_sum.ok == 0 and v_sum.failed > 0
+                ):
+                    had_errors = True
             finally:
                 client.close()
 

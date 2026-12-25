@@ -19,6 +19,7 @@ from commit_holmes.git.plumbing import (
     is_partial_repo,
     list_commits,
     snapshot_refs_state,
+    verify_repo_identity,
 )
 from commit_holmes.git.trailers import parse_trailers
 from commit_holmes.models import CommitRecord
@@ -61,6 +62,12 @@ def run_collect(
             result.repos.append({"repo": rcfg.name, "status": "skipped", "detail": problem})
             result.errors += 1
             continue
+        if rcfg.remote_url:
+            id_err = verify_repo_identity(rcfg.path, rcfg.remote_url)
+            if id_err is not None:
+                result.repos.append({"repo": rcfg.name, "status": "skipped", "detail": id_err})
+                result.errors += 1
+                continue
         if not rcfg.paths and is_kernel_monorepo(rcfg.path):
             msg = "kernel monorepo requires explicit `paths` in holmes.toml"
             result.repos.append({"repo": rcfg.name, "status": "skipped", "detail": msg})

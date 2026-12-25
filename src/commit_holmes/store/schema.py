@@ -1,4 +1,4 @@
-"""SQLite schema definition, initialization, and v1->v2 migration (WAL mode)."""
+"""SQLite schema definition, initialization, and migrations (WAL mode)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import sqlite3
 
 from commit_holmes.analysis.dedup import normalize_subject
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS commits (
 );
 
 CREATE INDEX IF NOT EXISTS idx_commits_repo_date ON commits(repo_id, author_date DESC);
+CREATE INDEX IF NOT EXISTS idx_commits_repo_sha_date
+    ON commits(repo_id, sha, author_date, subject);
 CREATE INDEX IF NOT EXISTS idx_commits_patch_id ON commits(patch_id);
 CREATE INDEX IF NOT EXISTS idx_commits_change_id ON commits(change_id);
 CREATE INDEX IF NOT EXISTS idx_commits_blob_sig ON commits(blob_sig);
@@ -107,6 +109,24 @@ CREATE TABLE IF NOT EXISTS enrich_markers (
     PRIMARY KEY (unit_id, source)
 );
 
+CREATE TABLE IF NOT EXISTS cve_entries (
+    cve_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    program_files_json TEXT NOT NULL DEFAULT '[]',
+    cwes_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cve_commit_mappings (
+    cve_id TEXT NOT NULL REFERENCES cve_entries(cve_id) ON DELETE CASCADE,
+    sha TEXT NOT NULL,
+    PRIMARY KEY (cve_id, sha)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cve_map_sha ON cve_commit_mappings(sha);
+
 CREATE TABLE IF NOT EXISTS code_slices (
     unit_id INTEGER PRIMARY KEY REFERENCES change_units(id) ON DELETE CASCADE,
     core_diff TEXT NOT NULL,
@@ -133,8 +153,11 @@ CREATE TABLE IF NOT EXISTS verdicts (
     UNIQUE(unit_id, stage, model, prompt_hash, input_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_verdicts_lookup ON verdicts(stage, model, prompt_hash, status);
+CREATE INDEX IF NOT EXISTS idx_verdicts_lookup
+    ON verdicts(stage, model, prompt_hash, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_unit ON verdicts(unit_id, stage);
+CREATE INDEX IF NOT EXISTS idx_verdicts_latest
+    ON verdicts(unit_id, stage, status, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS reviews (
     unit_id INTEGER PRIMARY KEY REFERENCES change_units(id) ON DELETE CASCADE,
@@ -151,7 +174,7 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(r[1]) for r in rows}
 
 
-def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+def _migrate_schema(conn: sqlite3.Connection) -> None:
     commit_cols = _table_columns(conn, "commits")
     if "norm_subject" not in commit_cols:
         conn.execute("ALTER TABLE commits ADD COLUMN norm_subject TEXT NOT NULL DEFAULT ''")
@@ -203,12 +226,21 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE verdicts_v2 RENAME TO verdicts")
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_commits_norm_subject ON commits(norm_subject)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_commits_repo_sha_date "
+        "ON commits(repo_id, sha, author_date, subject)"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_members_sha ON change_unit_members(sha)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cve_map_sha ON cve_commit_mappings(sha)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_verdicts_lookup "
         "ON verdicts(stage, model, prompt_hash, status)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_verdicts_unit ON verdicts(unit_id, stage)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_latest "
+        "ON verdicts(unit_id, stage, status, created_at DESC, id DESC)"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_verdicts_input "
         "ON verdicts(unit_id, stage, model, prompt_hash, input_hash, status)"
@@ -222,7 +254,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(SCHEMA_SQL)
-    _migrate_v1_to_v2(conn)
+    _migrate_schema(conn)
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
         (SCHEMA_VERSION,),

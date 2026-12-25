@@ -7,9 +7,9 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 DEFAULT_CONFIG_NAME = "holmes.toml"
 DEFAULT_DB_PATH = Path(".holmes/holmes.db")
@@ -33,7 +33,7 @@ BUILTIN_ALL_FIX_KINDS: tuple[str, ...] = (
 )
 
 _GITHUB_HTTPS_RE = re.compile(r"https?://(?:[^@/]+@)?github\.com/([^/\s]+)/([^/\s#?]+)")
-_GITHUB_SSH_RE = re.compile(r"(?:ssh://)?git@github\.com[:/]([^/\s]+)/([^/\s#?]+)")
+_GITHUB_SSH_RE = re.compile(r"(?:ssh://(?:[^@/\s]+@)?)?github\.com[:/]([^/\s]+)/([^/\s#?]+)")
 
 
 class RepoConfig(BaseModel):
@@ -56,6 +56,18 @@ class RepoConfig(BaseModel):
     ingest_releases: bool = False
     skip: bool = False
     domain_hint: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_clone_path(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            path_val = data.get("path")
+            remote_val = str(data.get("remote_url") or "").strip()
+            name_val = str(data.get("name") or "").strip()
+            if (path_val is None or str(path_val).strip() == "") and remote_val and name_val:
+                data = dict(data)
+                data["path"] = Path(".holmes/repos") / name_val
+        return data
 
     def resolved_forge(self) -> str:
         if self.forge != "auto":
@@ -197,6 +209,19 @@ def _resolve_relative(path: Path, base_dir: Path) -> Path:
     return path if path.is_absolute() else (base_dir / path).resolve()
 
 
+def resolve_config_path(
+    config_path: Path | None = None,
+    *,
+    dotenv_path: Path | None = None,
+) -> Path:
+    """Resolve active config file path: explicit arg > env > .env > default ``holmes.toml``."""
+    if config_path is not None:
+        return Path(config_path)
+    dotenv = load_dotenv(dotenv_path)
+    env_cfg = os.environ.get("HOLMES_CONFIG") or dotenv.get("HOLMES_CONFIG")
+    return Path(env_cfg) if env_cfg else Path(DEFAULT_CONFIG_NAME)
+
+
 def load_config(
     config_path: Path | None = None,
     *,
@@ -205,9 +230,7 @@ def load_config(
 ) -> HolmesConfig:
     """Load configuration from TOML + env/.env overrides."""
     dotenv = load_dotenv(dotenv_path)
-    env_cfg = os.environ.get("HOLMES_CONFIG") or dotenv.get("HOLMES_CONFIG")
-    candidate = config_path or (Path(env_cfg) if env_cfg else Path(DEFAULT_CONFIG_NAME))
-    candidate = Path(candidate)
+    candidate = resolve_config_path(config_path, dotenv_path=dotenv_path)
 
     raw: dict = {}
     if candidate.is_file():

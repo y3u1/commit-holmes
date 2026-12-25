@@ -6,7 +6,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from commit_holmes.config import HolmesConfig
-from commit_holmes.git.plumbing import GitError, check_repo, clone_repo, sync_repo
+from commit_holmes.git.plumbing import (
+    GitError,
+    check_repo,
+    clone_repo,
+    sync_repo,
+    verify_repo_identity,
+)
 from commit_holmes.sources.vulns import sync_vulns_repo
 from commit_holmes.store.repository import HolmesStore
 
@@ -37,7 +43,11 @@ def run_sync(
             if rcfg.remote_url and rcfg.auto_clone:
                 try:
                     head_sha = clone_repo(
-                        rcfg.remote_url, rcfg.path, allow_partial=rcfg.allow_partial
+                        rcfg.remote_url,
+                        rcfg.path,
+                        allow_partial=rcfg.allow_partial,
+                        refs=rcfg.refs,
+                        all_refs=rcfg.all_refs,
                     )
                     store.update_repo_sync(repo_id, head_sha)
                     result.repos.append(
@@ -52,6 +62,12 @@ def run_sync(
             result.repos.append({"repo": rcfg.name, "status": "error", "detail": problem})
             result.errors += 1
             continue
+        if rcfg.remote_url:
+            id_err = verify_repo_identity(rcfg.path, rcfg.remote_url)
+            if id_err is not None:
+                result.repos.append({"repo": rcfg.name, "status": "error", "detail": id_err})
+                result.errors += 1
+                continue
         try:
             old_head, new_head = sync_repo(rcfg.path, refs=rcfg.refs, all_refs=rcfg.all_refs)
             store.update_repo_sync(repo_id, new_head)

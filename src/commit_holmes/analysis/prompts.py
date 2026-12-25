@@ -68,7 +68,19 @@ Repository context follows:
 """
 
 
-def _has_custom_prompt(prompt_cfg: PromptConfig | None, domain: str) -> bool:
+def _has_custom_screen_prompt(prompt_cfg: PromptConfig | None, domain: str) -> bool:
+    if prompt_cfg is None:
+        return domain != "linux_npu_driver"
+    return bool(
+        prompt_cfg.target
+        or prompt_cfg.include_criteria
+        or prompt_cfg.exclude_criteria
+        or prompt_cfg.extra_instructions
+        or domain != "linux_npu_driver"
+    )
+
+
+def _has_custom_verify_prompt(prompt_cfg: PromptConfig | None, domain: str) -> bool:
     if prompt_cfg is None:
         return domain != "linux_npu_driver"
     return bool(
@@ -78,7 +90,6 @@ def _has_custom_prompt(prompt_cfg: PromptConfig | None, domain: str) -> bool:
         or prompt_cfg.extra_instructions
         or prompt_cfg.layers
         or prompt_cfg.fix_kinds
-        or prompt_cfg.screen_template
         or prompt_cfg.verify_template
         or domain != "linux_npu_driver"
     )
@@ -92,7 +103,7 @@ def build_screen_system(
     """Build Stage A system prompt honoring ``[prompt]`` overrides or custom template."""
     if prompt_cfg is not None and prompt_cfg.screen_template is not None:
         return prompt_cfg.screen_template.read_text(encoding="utf-8")
-    if not _has_custom_prompt(prompt_cfg, domain):
+    if not _has_custom_screen_prompt(prompt_cfg, domain):
         return _SCREEN_SYSTEM
 
     assert prompt_cfg is not None
@@ -132,7 +143,7 @@ def build_verify_system(
     if prompt_cfg is not None and prompt_cfg.verify_template is not None:
         tmpl = prompt_cfg.verify_template.read_text(encoding="utf-8").rstrip()
         return f"{tmpl}{hint_block}\n\n{repo_ctx}"
-    if not _has_custom_prompt(prompt_cfg, domain) and not hint_block:
+    if not _has_custom_verify_prompt(prompt_cfg, domain) and not hint_block:
         return _VERIFY_SYSTEM_RULES + repo_ctx
 
     assert prompt_cfg is not None
@@ -187,9 +198,18 @@ def screen_prompt_hash(system_text: str | None = None) -> str:
     return hashlib.sha256(f"{PROMPT_VERSION}:screen:{body}".encode()).hexdigest()[:16]
 
 
-def verify_prompt_hash(repo_ctx: str = "", *, system_text: str | None = None) -> str:
+def verify_prompt_hash(
+    repo_ctx: str = "",
+    *,
+    system_text: str | None = None,
+    layers: Sequence[str] = (),
+    fix_kinds: Sequence[str] = (),
+) -> str:
     body = system_text if system_text is not None else (_VERIFY_SYSTEM_RULES + repo_ctx)
-    return hashlib.sha256(f"{PROMPT_VERSION}:verify:{body}".encode()).hexdigest()[:16]
+    norm_layers = ",".join(x.strip().lower() for x in layers if x.strip())
+    norm_kinds = ",".join(x.strip().lower() for x in fix_kinds if x.strip())
+    raw = f"{PROMPT_VERSION}:verify:layers={norm_layers}:kinds={norm_kinds}:{body}".encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _truncate(text: str, limit: int) -> str:

@@ -23,6 +23,7 @@ from commit_holmes.models import (
     ReviewRecord,
     TrailerInfo,
 )
+from commit_holmes.store import cve_ops, query_ops
 from commit_holmes.store.schema import init_schema
 
 
@@ -1230,6 +1231,26 @@ class HolmesStore:
             for r in rows
         ]
 
+    # -------------------------------------------------------------------- cve
+
+    def replace_all_cves(self, entries_by_cve: dict[str, tuple[dict[str, Any], set[str]]]) -> None:
+        with self._lock:
+            cve_ops.replace_all_cves(self._conn, entries_by_cve)
+
+    def apply_cve_delta(
+        self,
+        upserted: dict[str, tuple[dict[str, Any], set[str]]],
+        deleted_cve_ids: Sequence[str],
+    ) -> None:
+        with self._lock:
+            cve_ops.apply_cve_delta(self._conn, upserted, deleted_cve_ids)
+
+    def reconcile_vulns_evidences(
+        self, *, repo_names: Sequence[str] | None = None
+    ) -> dict[str, int]:
+        with self._lock:
+            return cve_ops.reconcile_vulns_evidences(self._conn, repo_names=repo_names)
+
     # ---------------------------------------------------------------- reviews
 
     def upsert_review(self, review: ReviewRecord) -> ReviewRecord:
@@ -1384,271 +1405,21 @@ class HolmesStore:
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """SQL-paginated summary query for the web viewer and CLI."""
-        ctes = """
-        WITH latest_rule AS (
-            SELECT unit_id, result_json
-            FROM (
-                SELECT unit_id, result_json,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY unit_id ORDER BY created_at DESC, id DESC
-                       ) AS rn
-                FROM verdicts WHERE stage = 'rule' AND status = 'ok'
-            ) WHERE rn = 1
-        ),
-        latest_screen AS (
-            SELECT unit_id, result_json
-            FROM (
-                SELECT unit_id, result_json,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY unit_id ORDER BY created_at DESC, id DESC
-                       ) AS rn
-                FROM verdicts WHERE stage = 'screen' AND status = 'ok'
-            ) WHERE rn = 1
-        ),
-        latest_verify AS (
-            SELECT unit_id, result_json
-            FROM (
-                SELECT unit_id, result_json,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY unit_id ORDER BY created_at DESC, id DESC
-                       ) AS rn
-                FROM verdicts WHERE stage = 'verify' AND status = 'ok'
-            ) WHERE rn = 1
-        ),
-        first_ev AS (
-            SELECT unit_id, title, meta_json
-            FROM (
-                SELECT unit_id, title, meta_json,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY unit_id ORDER BY source ASC, external_id ASC
-                       ) AS rn
-                FROM evidences
-            ) WHERE rn = 1
-        )
-        """
-        from_joins = """
-        FROM change_units u
-        JOIN repos r ON r.id = u.canonical_repo_id
-        LEFT JOIN commits c ON c.repo_id = u.canonical_repo_id AND c.sha = u.canonical_sha
-        LEFT JOIN reviews rev ON rev.unit_id = u.id
-        LEFT JOIN latest_rule lr ON lr.unit_id = u.id
-        LEFT JOIN latest_screen ls ON ls.unit_id = u.id
-        LEFT JOIN latest_verify lv ON lv.unit_id = u.id
-        LEFT JOIN first_ev fe ON fe.unit_id = u.id
-        """
-
-        clauses: list[str] = []
-        params: list[Any] = []
-        if repo:
-            clauses.append("r.name = ?")
-            params.append(repo)
-        if seed_only:
-            clauses.append("u.is_seed = 1")
-        if source:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM evidences ev WHERE ev.unit_id = u.id AND ev.source = ?)"
-            )
-            params.append(source)
-        if layer:
-            clauses.append("json_extract(lv.result_json, '$.layer') = ?")
-            params.append(layer)
-        if fix_kind:
-            clauses.append("json_extract(lv.result_json, '$.fix_kind') = ?")
-            params.append(fix_kind)
-        if review_verdict:
-            clauses.append("COALESCE(rev.verdict, 'unreviewed') = ?")
-            params.append(review_verdict)
-        q_clean = (query or "").strip()
-        if q_clean:
-            like = f"%{q_clean}%"
-            clauses.append(
-                "(u.canonical_sha LIKE ? OR r.name LIKE ? OR "
-                "COALESCE(c.subject, fe.title, '') LIKE ? OR "
-                "u.seed_reason LIKE ? OR COALESCE(rev.tags_json, '[]') LIKE ?)"
-            )
-            params.extend((like, like, like, like, like))
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        select_cols = """
-        SELECT
-            u.id,
-            u.kind,
-            r.name AS repo,
-            u.canonical_sha AS sha,
-            u.is_seed,
-            u.seed_reason,
-            u.duplicate_count,
-            COALESCE(c.subject, fe.title, '') AS subject,
-            COALESCE(
-                c.author_date,
-                json_extract(fe.meta_json, '$.merged_at'),
-                json_extract(fe.meta_json, '$.published_at'),
-                ''
-            ) AS author_date,
-            COALESCE(json_extract(lr.result_json, '$.action'), '') AS rule_action,
-            json_extract(ls.result_json, '$.is_relevant') AS is_relevant,
-            json_extract(ls.result_json, '$.confidence') AS confidence,
-            json_extract(lv.result_json, '$.is_vuln_fix') AS is_vuln_fix,
-            COALESCE(json_extract(lv.result_json, '$.fix_kind'), '') AS fix_kind,
-            COALESCE(json_extract(lv.result_json, '$.layer'), '') AS layer,
-            COALESCE(rev.verdict, 'unreviewed') AS review_verdict,
-            COALESCE(rev.tags_json, '[]') AS tags_json
-        """
-
+        """Fast 2-phase SQL-paginated summary query for the web viewer and CLI."""
         with self._lock:
-            total = int(
-                self._conn.execute(
-                    f"{ctes} SELECT COUNT(*) {from_joins} {where_sql}",
-                    params,
-                ).fetchone()[0]
+            return query_ops.query_units_summary_fast(
+                self._conn,
+                repo=repo,
+                layer=layer,
+                fix_kind=fix_kind,
+                review_verdict=review_verdict,
+                source=source,
+                seed_only=seed_only,
+                query=query,
+                limit=limit,
+                offset=offset,
             )
-            rows = self._conn.execute(
-                f"{ctes} {select_cols} {from_joins} {where_sql} "
-                "ORDER BY author_date DESC, u.id DESC LIMIT ? OFFSET ?",
-                [*params, limit, offset],
-            ).fetchall()
-            page_ids = [int(r["id"]) for r in rows]
-            ev_sources_map: dict[int, list[str]] = {}
-            if page_ids:
-                ph = ",".join("?" for _ in page_ids)
-                for er in self._conn.execute(
-                    f"SELECT DISTINCT unit_id, source FROM evidences "
-                    f"WHERE unit_id IN ({ph}) ORDER BY source",
-                    page_ids,
-                ).fetchall():
-                    ev_sources_map.setdefault(int(er["unit_id"]), []).append(str(er["source"]))
-
-        items: list[dict[str, Any]] = []
-        for r in rows:
-            uid = int(r["id"])
-            sha = str(r["sha"])
-            is_rel_raw = r["is_relevant"]
-            is_vuln_raw = r["is_vuln_fix"]
-            items.append(
-                {
-                    "id": uid,
-                    "kind": str(r["kind"]),
-                    "repo": str(r["repo"]),
-                    "sha": sha,
-                    "short_sha": sha[:12],
-                    "subject": str(r["subject"] or ""),
-                    "author_date": str(r["author_date"] or ""),
-                    "is_seed": bool(r["is_seed"]),
-                    "seed_reason": str(r["seed_reason"] or ""),
-                    "duplicate_count": int(r["duplicate_count"]),
-                    "sources": ev_sources_map.get(uid, []),
-                    "rule_action": str(r["rule_action"] or ""),
-                    "is_relevant": None if is_rel_raw is None else bool(is_rel_raw),
-                    "confidence": None if r["confidence"] is None else int(r["confidence"]),
-                    "is_vuln_fix": None if is_vuln_raw is None else bool(is_vuln_raw),
-                    "fix_kind": str(r["fix_kind"] or ""),
-                    "layer": str(r["layer"] or ""),
-                    "review_verdict": str(r["review_verdict"] or "unreviewed"),
-                    "tags": json.loads(str(r["tags_json"] or "[]")),
-                }
-            )
-        return {"total": total, "offset": offset, "limit": limit, "items": items}
 
     def get_status_summary(self) -> dict[str, Any]:
         with self._lock:
-            repo_rows = self._conn.execute(
-                """
-                SELECT r.name, r.forge, r.github_repo, r.last_head, r.last_synced_at,
-                       COUNT(c.id) AS commits,
-                       MAX(c.author_date) AS latest_commit_date
-                FROM repos r
-                LEFT JOIN commits c ON c.repo_id = r.id
-                GROUP BY r.id
-                ORDER BY r.name
-                """
-            ).fetchall()
-            total_commits = int(self._conn.execute("SELECT COUNT(*) FROM commits").fetchone()[0])
-            total_units = int(self._conn.execute("SELECT COUNT(*) FROM change_units").fetchone()[0])
-            commit_units = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM change_units WHERE kind = 'commit'"
-                ).fetchone()[0]
-            )
-            pr_units = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM change_units WHERE kind = 'pr'"
-                ).fetchone()[0]
-            )
-            release_units = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM change_units WHERE kind = 'release'"
-                ).fetchone()[0]
-            )
-            seed_units = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM change_units WHERE is_seed = 1"
-                ).fetchone()[0]
-            )
-            ev_rows = self._conn.execute(
-                "SELECT source, COUNT(*) AS cnt, COUNT(DISTINCT unit_id) AS units "
-                "FROM evidences GROUP BY source ORDER BY source"
-            ).fetchall()
-            slices_count = int(self._conn.execute("SELECT COUNT(*) FROM code_slices").fetchone()[0])
-            rule_rows = self._conn.execute(
-                "SELECT json_extract(result_json, '$.action') AS action, COUNT(*) AS cnt "
-                "FROM verdicts WHERE stage = 'rule' AND status = 'ok' GROUP BY action"
-            ).fetchall()
-            screen_hits = int(
-                self._conn.execute(
-                    "SELECT COUNT(DISTINCT unit_id) FROM verdicts "
-                    "WHERE stage = 'screen' AND status = 'ok' "
-                    "AND json_extract(result_json, '$.is_relevant') = 1"
-                ).fetchone()[0]
-            )
-            screen_total = int(
-                self._conn.execute(
-                    "SELECT COUNT(DISTINCT unit_id) FROM verdicts "
-                    "WHERE stage = 'screen' AND status = 'ok'"
-                ).fetchone()[0]
-            )
-            verify_total = int(
-                self._conn.execute(
-                    "SELECT COUNT(DISTINCT unit_id) FROM verdicts "
-                    "WHERE stage = 'verify' AND status = 'ok'"
-                ).fetchone()[0]
-            )
-            verify_vulns = int(
-                self._conn.execute(
-                    "SELECT COUNT(DISTINCT unit_id) FROM verdicts "
-                    "WHERE stage = 'verify' AND status = 'ok' "
-                    "AND json_extract(result_json, '$.is_vuln_fix') = 1"
-                ).fetchone()[0]
-            )
-            reviews_done = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM reviews WHERE verdict != 'unreviewed'"
-                ).fetchone()[0]
-            )
-
-        return {
-            "db_path": str(self.db_path),
-            "repos": [dict(r) for r in repo_rows],
-            "totals": {
-                "commits": total_commits,
-                "units": total_units,
-                "commit_units": commit_units,
-                "pr_units": pr_units,
-                "release_units": release_units,
-                "dedup_dropped": max(0, total_commits - commit_units),
-                "seeds": seed_units,
-                "code_slices": slices_count,
-                "reviews_done": reviews_done,
-            },
-            "evidences": {
-                str(r["source"]): {"count": int(r["cnt"]), "units": int(r["units"])}
-                for r in ev_rows
-            },
-            "funnel": {
-                "rules": {str(r["action"]): int(r["cnt"]) for r in rule_rows},
-                "screen_total": screen_total,
-                "screen_hits": screen_hits,
-                "verify_total": verify_total,
-                "verify_vuln_fixes": verify_vulns,
-            },
-        }
+            return query_ops.get_status_summary_data(self._conn, str(self.db_path))

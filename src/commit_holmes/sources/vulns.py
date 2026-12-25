@@ -1,4 +1,4 @@
-"""Linux kernel CNA ``vulns.git`` enricher (CVE <-> fixing commit SHA index)."""
+"""Linux kernel CNA ``vulns.git`` enricher backed by persistent SQLite CVE tables."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from commit_holmes.config import VulnsConfig
 from commit_holmes.git.plumbing import GitError, get_head_sha, git
-from commit_holmes.models import ChangeUnit, Evidence
+from commit_holmes.models import ChangeUnit
 from commit_holmes.sources.base import BaseEnricher, EnrichContext, EnrichStats
 
 _SHA_RE = re.compile(r"\b([0-9a-f]{40})\b", re.IGNORECASE)
@@ -29,6 +30,15 @@ class VulnEntry:
     url: str
     program_files: tuple[str, ...]
     cwes: tuple[str, ...]
+
+    def to_db_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "description": self.description,
+            "url": self.url,
+            "program_files": list(self.program_files),
+            "cwes": list(self.cwes),
+        }
 
 
 def sync_vulns_repo(cfg: VulnsConfig) -> str:
@@ -154,39 +164,67 @@ def compute_vulns_state(vulns_root: Path) -> str:
     return f"dir:{digest.hexdigest()}"
 
 
-def build_vulns_delta_index(
-    vulns_root: Path, old_sha: str, new_sha: str
-) -> dict[str, list[VulnEntry]] | None:
-    """Index only CVE JSON files added/modified between ``old_sha`` and ``new_sha``."""
-    root = Path(vulns_root)
-    try:
-        raw = git(
-            root,
-            "diff",
-            "--name-only",
-            "--diff-filter=AM",
-            "-z",
-            old_sha,
-            new_sha,
-            "--",
-            "cve/published",
-        )
-    except GitError:
-        return None
-    index: dict[str, list[VulnEntry]] = {}
-    for raw_path in raw.split(b"\x00"):
-        if not raw_path:
-            continue
-        rel = raw_path.decode("utf-8", errors="replace")
-        if not rel.endswith(".json"):
-            continue
-        parsed = _parse_vuln_file(root / rel)
+def _scan_full_cves(vulns_root: Path) -> dict[str, tuple[dict[str, Any], set[str]]]:
+    entries: dict[str, tuple[dict[str, Any], set[str]]] = {}
+    published = Path(vulns_root) / "cve" / "published"
+    if not published.is_dir():
+        return entries
+    for json_file in published.rglob("*.json"):
+        parsed = _parse_vuln_file(json_file)
         if parsed is None:
             continue
         entry, shas = parsed
-        for sha in shas:
-            index.setdefault(sha, []).append(entry)
-    return index
+        entries[entry.cve_id] = (entry.to_db_dict(), shas)
+    return entries
+
+
+def _scan_delta_cves(
+    vulns_root: Path, old_sha: str, new_sha: str
+) -> tuple[dict[str, tuple[dict[str, Any], set[str]]], list[str]] | None:
+    """Diff ``cve/published`` between two git commits, returning ``(upserted, deleted_ids)``."""
+    root = Path(vulns_root)
+    try:
+        raw = git(root, "diff", "--name-status", "-z", old_sha, new_sha, "--", "cve/published")
+    except GitError:
+        return None
+    tokens = [t.decode("utf-8", errors="replace") for t in raw.split(b"\x00") if t]
+    upserted: dict[str, tuple[dict[str, Any], set[str]]] = {}
+    deleted: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if idx >= len(tokens):
+            break
+        if status.startswith(("R", "C")):
+            old_rel = tokens[idx]
+            new_rel = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            idx += 2
+            if status.startswith("R") and old_rel.endswith(".json"):
+                deleted.append(Path(old_rel).stem)
+            if new_rel.endswith(".json"):
+                parsed = _parse_vuln_file(root / new_rel)
+                if parsed is not None:
+                    entry, shas = parsed
+                    upserted[entry.cve_id] = (entry.to_db_dict(), shas)
+                else:
+                    deleted.append(Path(new_rel).stem)
+        else:
+            rel = tokens[idx]
+            idx += 1
+            if not rel.endswith(".json"):
+                continue
+            if status.startswith("D"):
+                deleted.append(Path(rel).stem)
+            else:
+                parsed = _parse_vuln_file(root / rel)
+                if parsed is not None:
+                    entry, shas = parsed
+                    upserted[entry.cve_id] = (entry.to_db_dict(), shas)
+                else:
+                    # File became unmapped / rejected / invalid -> delete stale CVE mapping.
+                    deleted.append(Path(rel).stem)
+    return upserted, deleted
 
 
 def build_vulns_index(vulns_root: Path) -> dict[str, list[VulnEntry]]:
@@ -195,7 +233,6 @@ def build_vulns_index(vulns_root: Path) -> dict[str, list[VulnEntry]]:
     published = Path(vulns_root) / "cve" / "published"
     if not published.is_dir():
         return index
-
     for json_file in published.rglob("*.json"):
         parsed = _parse_vuln_file(json_file)
         if parsed is None:
@@ -206,34 +243,17 @@ def build_vulns_index(vulns_root: Path) -> dict[str, list[VulnEntry]]:
     return index
 
 
-def _apply_vuln_matches(
-    ctx: EnrichContext,
-    unit_id: int,
-    matched: dict[str, VulnEntry],
-    stats: EnrichStats,
-) -> None:
-    evs = [
-        Evidence(
-            unit_id=unit_id,
-            source="vulns_git",
-            external_id=entry.cve_id,
-            title=entry.title,
-            body=entry.description,
-            labels=["cve", *entry.cwes],
-            url=entry.url,
-            meta={"program_files": list(entry.program_files), "cwes": list(entry.cwes)},
-        )
-        for entry in matched.values()
-    ]
-    stats.evidences_added += ctx.store.upsert_evidences(evs)
-    for cve_id in matched:
-        ctx.store.mark_seed(unit_id, f"vulns.git:{cve_id}")
-        stats.seeds_marked += 1
-    stats.enriched += 1
-
-
 class VulnsGitEnricher(BaseEnricher):
-    """Cross-reference units against local Linux kernel ``vulns.git`` CVE mappings."""
+    """Cross-reference units against the persistent SQLite ``vulns.git`` CVE index.
+
+    - Global CVE index state (``vulns_index_state``) is kept separate from per-repo
+      reconciliation state (``vulns_repo_state:<repo>``) so enriching repo A never
+      consumes repo B's CVE delta.
+    - Reconciling a repo matches against the FULL persistent CVE index, so new units
+      always receive both historical and newly published CVEs.
+    - Corrected or withdrawn CVEs have stale ``vulns_git`` evidences and seed reasons
+      removed without touching seed reasons from other sources.
+    """
 
     name = "vulns"
 
@@ -252,66 +272,53 @@ class VulnsGitEnricher(BaseEnricher):
             return stats
 
         current_state = compute_vulns_state(vulns_path)
-        prev_state = ctx.store.get_meta("vulns_last_state")
-        vulns_changed = force or (prev_state != current_state)
+        prev_index_state = ctx.store.get_meta("vulns_index_state")
 
-        full_index: dict[str, list[VulnEntry]] | None = None
-        already_matched_units: set[int] = set()
-
-        # Reverse pass: when vulns.git changed, scan new/updated CVEs against existing units.
-        if vulns_changed:
-            delta_index: dict[str, list[VulnEntry]] | None = None
+        # 1. Update global persistent CVE index in SQLite if vulns.git changed (or forced).
+        if force or prev_index_state != current_state:
+            delta: tuple[dict[str, tuple[dict[str, Any], set[str]]], list[str]] | None = None
             if (
                 not force
-                and prev_state
-                and prev_state.startswith("git:")
+                and prev_index_state
+                and prev_index_state.startswith("git:")
                 and current_state.startswith("git:")
             ):
-                delta_index = build_vulns_delta_index(
-                    vulns_path, prev_state.removeprefix("git:"), current_state.removeprefix("git:")
+                delta = _scan_delta_cves(
+                    vulns_path,
+                    prev_index_state.removeprefix("git:"),
+                    current_state.removeprefix("git:"),
                 )
-            if delta_index is None:
-                full_index = build_vulns_index(vulns_path)
-                delta_index = full_index
+            if delta is not None:
+                upserted, deleted = delta
+                ctx.store.apply_cve_delta(upserted, deleted)
+            else:
+                ctx.store.replace_all_cves(_scan_full_cves(vulns_path))
+            ctx.store.set_meta("vulns_index_state", current_state)
 
-            if delta_index:
-                repo_filter = list(ctx.repo_names) if ctx.repo_names else None
-                sha_to_units = ctx.store.find_units_by_member_shas(
-                    list(delta_index.keys()), repo_names=repo_filter
-                )
-                unit_matches: dict[int, dict[str, VulnEntry]] = {}
-                for sha, unit_ids in sha_to_units.items():
-                    for uid in unit_ids:
-                        dest = unit_matches.setdefault(uid, {})
-                        for entry in delta_index.get(sha, ()):
-                            dest.setdefault(entry.cve_id, entry)
-                for uid, matched in unit_matches.items():
-                    stats.checked += 1
-                    _apply_vuln_matches(ctx, uid, matched, stats)
-                    ctx.store.mark_enriched(uid, self.name, "ok")
-                    already_matched_units.add(uid)
+        # 2. Reconcile ONLY target repos that are stale or have new unenriched units.
+        all_repo_names = [str(r["name"]) for r in ctx.store.list_repos()]
+        target_repos = (
+            [r for r in all_repo_names if r in ctx.repo_names]
+            if ctx.repo_names is not None
+            else all_repo_names
+        )
+        repos_with_new_units = {u.canonical_repo for u in units if u.canonical_repo}
+        stale_repos: list[str] = []
+        for rname in target_repos:
+            repo_state = ctx.store.get_meta(f"vulns_repo_state:{rname}")
+            if force or repo_state != current_state or rname in repos_with_new_units:
+                stale_repos.append(rname)
 
-        # Forward pass: check newly collected units (or forced units) against the full index.
-        if units:
-            if full_index is None:
-                full_index = build_vulns_index(vulns_path)
-            for unit in units:
-                if unit.id in already_matched_units:
-                    continue
-                stats.checked += 1
-                members = ctx.store.get_unit_member_commits(unit.id)
-                candidate_shas = {unit.canonical_sha.lower()}
-                for m in members:
-                    candidate_shas.add(m.sha.lower())
+        if stale_repos:
+            rec = ctx.store.reconcile_vulns_evidences(repo_names=stale_repos)
+            stats.checked = rec["checked"]
+            stats.enriched = rec["enriched"]
+            stats.evidences_added = rec["evidences_added"]
+            stats.seeds_marked = rec["seeds_marked"]
+            for rname in stale_repos:
+                ctx.store.set_meta(f"vulns_repo_state:{rname}", current_state)
 
-                matched = {}
-                for sha in candidate_shas:
-                    for entry in full_index.get(sha, ()):
-                        matched.setdefault(entry.cve_id, entry)
+        for unit in units:
+            ctx.store.mark_enriched(unit.id, self.name, "ok")
 
-                if matched:
-                    _apply_vuln_matches(ctx, unit.id, matched, stats)
-                ctx.store.mark_enriched(unit.id, self.name, "ok")
-
-        ctx.store.set_meta("vulns_last_state", current_state)
         return stats
