@@ -1,0 +1,218 @@
+"""Declarative TOML configuration, .env loading, and token resolution."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+DEFAULT_CONFIG_NAME = "holmes.toml"
+DEFAULT_DB_PATH = Path(".holmes/holmes.db")
+DEFAULT_LAYERS = ["kernel_driver", "firmware_interface"]
+DEFAULT_FIX_KINDS = ["vuln_fix", "bug_fix"]
+
+_GITHUB_HTTPS_RE = re.compile(r"https?://(?:[^@/]+@)?github\.com/([^/\s]+)/([^/\s#?]+)")
+_GITHUB_SSH_RE = re.compile(r"(?:ssh://)?git@github\.com[:/]([^/\s]+)/([^/\s#?]+)")
+
+
+class RepoConfig(BaseModel):
+    """Configuration for a single tracked Git repository."""
+
+    name: str
+    path: Path
+    remote_url: str = ""
+    forge: Literal["auto", "github", "gerrit", "kernel", "other"] = "auto"
+    github_repo: str = ""
+    gerrit_url: str = ""
+    paths: list[str] = Field(default_factory=list)
+    ext: list[str] = Field(default_factory=list)
+    refs: list[str] = Field(default_factory=list)
+    all_refs: bool = False
+    no_merges: bool = True
+    allow_partial: bool = True
+    ingest_prs: bool = False
+    ingest_releases: bool = False
+    skip: bool = False
+    domain_hint: str = ""
+
+    def resolved_forge(self) -> str:
+        if self.forge != "auto":
+            return self.forge
+        if self.github_repo or infer_github_repo(self.remote_url):
+            return "github"
+        url = self.remote_url.lower()
+        if "googlesource.com" in url or "codelinaro.org" in url or self.gerrit_url:
+            return "gerrit"
+        if "kernel.org" in url or "gregkh/linux" in url or "torvalds/linux" in url:
+            return "kernel"
+        return "other"
+
+    def resolved_github_repo(self) -> str | None:
+        if self.github_repo:
+            return self.github_repo.strip("/")
+        return infer_github_repo(self.remote_url)
+
+
+class VulnsConfig(BaseModel):
+    """Linux kernel CNA vulns.git repository configuration."""
+
+    enabled: bool = True
+    path: Path = Path(".holmes/vulns.git")
+    remote_url: str = "https://git.kernel.org/pub/scm/linux/security/vulns.git"
+
+
+class LLMSettings(BaseModel):
+    """OpenAI-compatible LLM settings (resolved with env/.env precedence)."""
+
+    api_key: str | None = Field(default=None, repr=False)
+    base_url: str | None = None
+    model: str | None = None
+    workers: int = Field(default=8, ge=1)
+    timeout: float = Field(default=60.0, gt=0)
+    json_mode: bool = True
+    cache_dir: Path | None = Path(".holmes/llm_cache")
+
+
+class HolmesConfig(BaseModel):
+    """Top-level CommitHolmes configuration."""
+
+    db_path: Path = DEFAULT_DB_PATH
+    domain: str = "linux_npu_driver"
+    max_file_bytes: int = Field(default=1_048_576, ge=1)
+    max_diff_chars: int = Field(default=16_000, ge=500)
+    max_func_chars: int = Field(default=6_000, ge=500)
+    min_conf: int = Field(default=3, ge=1, le=5)
+    default_layers: list[str] = Field(default_factory=lambda: list(DEFAULT_LAYERS))
+    default_fix_kinds: list[str] = Field(default_factory=lambda: list(DEFAULT_FIX_KINDS))
+    vulns: VulnsConfig = Field(default_factory=VulnsConfig)
+    llm: LLMSettings = Field(default_factory=LLMSettings)
+    repos: list[RepoConfig] = Field(default_factory=list)
+    config_dir: Path = Field(default_factory=Path.cwd, exclude=True)
+
+
+def infer_github_repo(remote_url: str) -> str | None:
+    """Infer ``owner/repo`` from an HTTPS or SSH GitHub remote URL."""
+    if not remote_url:
+        return None
+    for pattern in (_GITHUB_HTTPS_RE, _GITHUB_SSH_RE):
+        match = pattern.search(remote_url.strip())
+        if match:
+            owner, repo = match.group(1), match.group(2)
+            if repo.endswith(".git"):
+                repo = repo[:-4]
+            if owner and repo:
+                return f"{owner}/{repo}"
+    return None
+
+
+def load_dotenv(path: Path | None = None) -> dict[str, str]:
+    """Parse KEY=VALUE lines from ``.env``; return empty dict if absent."""
+    target = Path.cwd() / ".env" if path is None else Path(path)
+    values: dict[str, str] = {}
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _resolve_relative(path: Path, base_dir: Path) -> Path:
+    return path if path.is_absolute() else (base_dir / path).resolve()
+
+
+def load_config(
+    config_path: Path | None = None,
+    *,
+    db_override: Path | None = None,
+    dotenv_path: Path | None = None,
+) -> HolmesConfig:
+    """Load configuration from TOML + env/.env overrides."""
+    dotenv = load_dotenv(dotenv_path)
+    env_cfg = os.environ.get("HOLMES_CONFIG") or dotenv.get("HOLMES_CONFIG")
+    candidate = config_path or (Path(env_cfg) if env_cfg else Path(DEFAULT_CONFIG_NAME))
+    candidate = Path(candidate)
+
+    raw: dict = {}
+    if candidate.is_file():
+        with candidate.open("rb") as handle:
+            raw = tomllib.load(handle)
+        config_dir = candidate.resolve().parent
+    elif config_path is not None:
+        raise FileNotFoundError(f"config file not found: {candidate}")
+    else:
+        config_dir = Path.cwd().resolve()
+
+    cfg = HolmesConfig.model_validate(raw)
+    cfg.config_dir = config_dir
+
+    env_db = os.environ.get("HOLMES_DB") or dotenv.get("HOLMES_DB")
+    if db_override is not None:
+        cfg.db_path = Path(db_override).resolve()
+    elif env_db:
+        cfg.db_path = _resolve_relative(Path(env_db), Path.cwd())
+    else:
+        cfg.db_path = _resolve_relative(cfg.db_path, config_dir)
+
+    cfg.vulns.path = _resolve_relative(cfg.vulns.path, config_dir)
+    if cfg.llm.cache_dir is not None:
+        cfg.llm.cache_dir = _resolve_relative(cfg.llm.cache_dir, config_dir)
+
+    for repo in cfg.repos:
+        repo.path = _resolve_relative(repo.path, config_dir)
+
+    # Resolve LLM credentials with precedence: env > .env > toml
+    for field_name, env_key in (
+        ("api_key", "OPENAI_API_KEY"),
+        ("base_url", "OPENAI_BASE_URL"),
+        ("model", "OPENAI_MODEL"),
+    ):
+        val = os.environ.get(env_key) or dotenv.get(env_key) or getattr(cfg.llm, field_name)
+        setattr(cfg.llm, field_name, val or None)
+
+    return cfg
+
+
+def resolve_github_token(dotenv_path: Path | None = None) -> tuple[str | None, str]:
+    """Resolve GitHub token from env -> .env -> ``gh auth token``.
+
+    Returns ``(token, source)`` where source is one of ``env``, ``dotenv``, ``gh``, ``none``.
+    """
+    env_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if env_token:
+        return env_token, "env"
+    dotenv = load_dotenv(dotenv_path)
+    dotenv_token = dotenv.get("GITHUB_TOKEN", "").strip()
+    if dotenv_token:
+        return dotenv_token, "dotenv"
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None, "none"
+    token = proc.stdout.strip()
+    if proc.returncode == 0 and token:
+        return token, "gh"
+    return None, "none"

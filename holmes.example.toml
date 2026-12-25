@@ -1,0 +1,65 @@
+# CommitHolmes declarative multi-repository configuration
+db_path = ".holmes/holmes.db"
+domain = "linux_npu_driver"
+max_file_bytes = 1048576
+max_diff_chars = 16000
+min_conf = 3
+default_layers = ["kernel_driver", "firmware_interface"]
+default_fix_kinds = ["vuln_fix", "bug_fix"]
+
+[vulns]
+enabled = true
+path = ".holmes/vulns.git"
+remote_url = "https://git.kernel.org/pub/scm/linux/security/vulns.git"
+
+[llm]
+# Credentials are read from environment / .env (OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL)
+workers = 8
+timeout = 60.0
+json_mode = true
+cache_dir = ".holmes/llm_cache"
+
+# Example 1: GitHub driver repo (automatic commit -> PR / Issue enrichment)
+[[repos]]
+name = "xdna-driver"
+path = "../npu_repos/xdna-driver"
+forge = "github"
+paths = ["drivers/accel/amdxdna"]
+no_merges = true
+
+# Example 2: Linux kernel monorepo (scoped with paths, safe for partial clones)
+[[repos]]
+name = "linux-stable"
+path = "../npu_repos/linux-stable"
+forge = "kernel"
+paths = [
+    "drivers/accel/amdxdna",
+    "drivers/accel/ivpu",
+    "drivers/accel/ethosu",
+    "drivers/accel/rocket",
+]
+allow_partial = true
+no_merges = true
+
+# Example 3: Release-drop repo (also ingest merged PRs / release notes as candidates)
+[[repos]]
+name = "linux-npu-driver"
+path = "../npu_repos/linux-npu-driver"
+forge = "github"
+ingest_prs = true
+ingest_releases = true
+no_merges = true
+
+# Example 4: Android / Gerrit repo (multi-branch scan)
+[[repos]]
+name = "android-msm"
+path = "../npu_repos/android-msm"
+forge = "gerrit"
+gerrit_url = "https://android-review.googlesource.com"
+paths = [
+    "drivers/media/platform/msm/npu",
+    "drivers/media/platform/msm/npu_v2",
+]
+all_refs = true
+allow_partial = true
+no_merges = true

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CommitHolmes Viewer</title>
+  <style>
+    :root {
+      --bg: #0f172a; --panel: #1e293b; --border: #334155;
+      --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+      --ok: #22c55e; --bad: #ef4444; --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    header h1 { margin: 0; font-size: 16px; }
+    header .stats { color: var(--muted); font-size: 12px; }
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border); }
+    input, select, button, textarea {
+      background: #0b1220; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 10px; font: inherit;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    main { display: grid; grid-template-columns: 380px 1fr; height: calc(100vh - 96px); }
+    .list { overflow-y: auto; border-right: 1px solid var(--border); }
+    .item { padding: 10px 14px; border-bottom: 1px solid var(--border); cursor: pointer; }
+    .item:hover, .item.active { background: #1e293b; }
+    .item .meta { font-size: 11px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
+    .badge { padding: 1px 6px; border-radius: 4px; background: #334155; font-size: 11px; }
+    .badge.seed { background: #78350f; color: #fde68a; }
+    .badge.valid { background: #14532d; color: #bbf7d0; }
+    .badge.false_positive { background: #7f1d1d; color: #fecaca; }
+    .badge.unsure { background: #713f12; color: #fef08a; }
+    .detail { overflow-y: auto; padding: 16px 20px; }
+    .tabs { display: flex; gap: 6px; margin: 12px 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tabs button.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 600; }
+    pre { background: #0b1220; border: 1px solid var(--border); border-radius: 6px; padding: 12px; overflow-x: auto; white-space: pre-wrap; font-size: 12px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+    .review-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .diff-add { color: #86efac; } .diff-del { color: #fca5a5; } .diff-hunk { color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CommitHolmes</h1>
+    <div id="stats" class="stats">Loading…</div>
+  </header>
+  <div class="filters">
+    <input id="q" placeholder="Search SHA, subject, tag…" style="min-width:220px" />
+    <select id="repo"><option value="">All repos</option></select>
+    <select id="layer">
+      <option value="">All layers</option>
+      <option>kernel_driver</option><option>firmware_interface</option>
+      <option>userspace_shim</option><option>test_or_tool</option><option>docs_or_build</option>
+    </select>
+    <select id="fix_kind">
+      <option value="">All kinds</option>
+      <option>vuln_fix</option><option>bug_fix</option><option>hardening</option>
+      <option>feature</option><option>refactor</option>
+    </select>
+    <select id="verdict">
+      <option value="">All reviews</option>
+      <option>unreviewed</option><option>valid</option><option>false_positive</option><option>unsure</option>
+    </select>
+    <label style="display:flex;align-items:center;gap:4px;font-size:12px">
+      <input type="checkbox" id="seed_only" /> Seeds only
+    </label>
+    <button id="refresh">Refresh</button>
+  </div>
+  <main>
+    <div id="list" class="list"></div>
+    <div id="detail" class="detail"><p style="color:var(--muted)">Select a unit (j/k to navigate, 1/2/3 to label).</p></div>
+  </main>
+  <script>
+    let items = [], currentIdx = -1, currentDossier = null, activeTab = 'evidences';
+    const el = id => document.getElementById(id);
+    const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+    async function loadStats() {
+      const s = await (await fetch('/api/stats')).json();
+      el('stats').textContent =
+        `commits=${s.totals.commits} units=${s.totals.units} dedup=${s.totals.dedup_dropped} ` +
+        `seeds=${s.totals.seeds} vulns=${s.funnel.verify_vuln_fixes} reviewed=${s.totals.reviews_done}`;
+      const sel = el('repo');
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">All repos</option>' +
+        s.repos.map(r => `<option value="${esc(r.name)}">${esc(r.name)} (${r.commits})</option>`).join('');
+      sel.value = cur;
+    }
+
+    async function loadList() {
+      const p = new URLSearchParams();
+      for (const k of ['q','repo','layer','fix_kind','verdict']) if (el(k).value) p.set(k, el(k).value);
+      if (el('seed_only').checked) p.set('seed_only', '1');
+      p.set('limit', '200');
+      const data = await (await fetch('/api/units?' + p)).json();
+      items = data.items;
+      renderList();
+      if (items.length && currentIdx < 0) selectIdx(0);
+    }
+
+    function renderList() {
+      el('list').innerHTML = items.map((it, i) => `
+        <div class="item ${i===currentIdx?'active':''}" onclick="selectIdx(${i})">
+          <div>${esc(it.subject || '(no subject)')}</div>
+          <div class="meta">
+            <span>${esc(it.repo)}</span>
+            <code>${esc(it.short_sha)}</code>
+            ${it.is_seed ? '<span class="badge seed">seed</span>' : ''}
+            ${it.fix_kind ? `<span class="badge">${esc(it.fix_kind)}</span>` : ''}
+            ${it.review_verdict !== 'unreviewed' ? `<span class="badge ${it.review_verdict}">${it.review_verdict}</span>` : ''}
+            ${it.sources.map(s => `<span class="badge">${esc(s)}</span>`).join('')}
+          </div>
+        </div>`).join('');
+    }
+
+    async function selectIdx(idx) {
+      if (idx < 0 || idx >= items.length) return;
+      currentIdx = idx;
+      renderList();
+      currentDossier = await (await fetch('/api/units/' + items[idx].id)).json();
+      renderDetail();
+    }
+
+    function colorDiff(diff) {
+      return esc(diff).split('\n').map(ln => {
+        if (ln.startsWith('+') && !ln.startsWith('+++')) return `<span class="diff-add">${ln}</span>`;
+        if (ln.startsWith('-') && !ln.startsWith('---')) return `<span class="diff-del">${ln}</span>`;
+        if (ln.startsWith('@@')) return `<span class="diff-hunk">${ln}</span>`;
+        return ln;
+      }).join('\n');
+    }
+
+    function renderDetail() {
+      const d = currentDossier;
+      if (!d) return;
+      const u = d.unit, c = d.commit, rev = d.review;
+      let tabHtml = '';
+      if (activeTab === 'evidences') {
+        tabHtml = (d.evidences.length ? d.evidences.map(ev => `
+          <div class="card">
+            <div><strong>[${esc(ev.source)}]</strong> ${esc(ev.title)} ${ev.labels.map(l=>`<span class="badge">${esc(l)}</span>`).join(' ')}</div>
+            ${ev.url ? `<div><a style="color:var(--accent)" href="${esc(ev.url)}" target="_blank">${esc(ev.url)}</a></div>` : ''}
+            ${ev.body ? `<pre>${esc(ev.body)}</pre>` : ''}
+          </div>`).join('') : '<p style="color:var(--muted)">No evidences collected yet.</p>');
+      } else if (activeTab === 'diff') {
+        const diff = d.code_slice?.core_diff || '';
+        tabHtml = diff ? `<pre>${colorDiff(diff)}</pre>` : '<p style="color:var(--muted)">No diff available.</p>';
+      } else if (activeTab === 'funcs') {
+        const fns = d.code_slice?.changed_functions || [];
+        tabHtml = fns.length ? fns.map(f => `
+          <div class="card">
+            <div><strong>${esc(f.file_path)} :: ${esc(f.name)}</strong> <span class="badge">${esc(f.change_type)}</span></div>
+            ${f.before_code ? `<div style="color:var(--muted);margin-top:6px">Before:</div><pre>${esc(f.before_code)}</pre>` : ''}
+            ${f.after_code ? `<div style="color:var(--muted);margin-top:6px">After:</div><pre>${esc(f.after_code)}</pre>` : ''}
+          </div>`).join('') : '<p style="color:var(--muted)">No AST function slices.</p>';
+      } else {
+        tabHtml = `<pre>${esc(JSON.stringify(d.verdicts, null, 2))}</pre>`;
+      }
+
+      el('detail').innerHTML = `
+        <h2 style="margin:0 0 6px">${esc(c?.subject || u.canonical_sha)}</h2>
+        <div style="color:var(--muted);font-size:12px">
+          ${esc(u.canonical_repo)} · <code>${esc(u.canonical_sha)}</code> · dup=${u.duplicate_count}
+          ${u.is_seed ? ` · <span class="badge seed">seed: ${esc(u.seed_reason)}</span>` : ''}
+        </div>
+        <div class="card" style="margin-top:10px">
+          <div class="review-bar">
+            <button onclick="saveReview('valid')">1 Valid</button>
+            <button onclick="saveReview('false_positive')">2 False Positive</button>
+            <button onclick="saveReview('unsure')">3 Unsure</button>
+            <input id="tags" placeholder="tags (comma-separated)" value="${esc((rev.tags||[]).join(', '))}" style="flex:1;min-width:160px" />
+          </div>
+          <textarea id="note" rows="2" placeholder="Review note…" style="width:100%;margin-top:8px">${esc(rev.note||'')}</textarea>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px">Current: <strong>${esc(rev.verdict)}</strong></div>
+        </div>
+        <div class="tabs">
+          ${['evidences','diff','funcs','verdicts'].map(t =>
+            `<button class="${activeTab===t?'active':''}" onclick="activeTab='${t}';renderDetail()">${t}</button>`
+          ).join('')}
+        </div>
+        ${tabHtml}
+        ${c ? `<div class="card" style="margin-top:12px"><strong>Commit Message</strong><pre>${esc(c.message)}</pre></div>` : ''}
+      `;
+    }
+
+    async function saveReview(verdict) {
+      if (!currentDossier) return;
+      const tags = el('tags').value.split(',').map(s => s.trim()).filter(Boolean);
+      const note = el('note').value;
+      const res = await fetch('/api/units/' + currentDossier.unit.id + '/review', {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({verdict, tags, note}),
+      });
+      if (res.ok) {
+        currentDossier.review = await res.json();
+        items[currentIdx].review_verdict = verdict;
+        items[currentIdx].tags = tags;
+        renderList();
+        renderDetail();
+        loadStats();
+      }
+    }
+
+    document.addEventListener('keydown', e => {
+      if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
+      if (e.key === 'j') selectIdx(currentIdx + 1);
+      else if (e.key === 'k') selectIdx(currentIdx - 1);
+      else if (e.key === '1') saveReview('valid');
+      else if (e.key === '2') saveReview('false_positive');
+      else if (e.key === '3') saveReview('unsure');
+      else if (e.key === 't' && el('tags')) { e.preventDefault(); el('tags').focus(); }
+    });
+
+    for (const id of ['repo','layer','fix_kind','verdict','seed_only']) el(id).addEventListener('change', () => { currentIdx = -1; loadList(); });
+    el('q').addEventListener('keydown', e => { if (e.key === 'Enter') { currentIdx = -1; loadList(); } });
+    el('refresh').addEventListener('click', () => { loadStats(); loadList(); });
+    loadStats(); loadList();
+  </script>
+</body>
+</html>
